@@ -530,4 +530,51 @@ CREATE TABLE IF NOT EXISTS `ai_usage_log` (
     INDEX `idx_user_day` (`user_id`, `created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- MCP server (AI assistants) — OAuth, see core/OAuthServer.php
+CREATE TABLE IF NOT EXISTS `oauth_clients` (
+    `client_id`     VARCHAR(64) NOT NULL PRIMARY KEY,
+    `client_name`   VARCHAR(100) NOT NULL,
+    `redirect_uris` TEXT NOT NULL,
+    `created_at`    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX `idx_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `oauth_grants` (
+    `id`           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    `user_id`      INT UNSIGNED NOT NULL,
+    `client_id`    VARCHAR(64) NOT NULL,
+    `app_name`     VARCHAR(100) NOT NULL,
+    `scope`        VARCHAR(100) NOT NULL,
+    `created_at`   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `last_used_at` DATETIME DEFAULT NULL,
+    `revoked_at`   DATETIME DEFAULT NULL,
+    FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`client_id`) REFERENCES `oauth_clients`(`client_id`) ON DELETE CASCADE,
+    INDEX `idx_user_client` (`user_id`, `client_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `oauth_codes` (
+    `code_hash`      CHAR(64) NOT NULL PRIMARY KEY,
+    `client_id`      VARCHAR(64) NOT NULL,
+    `user_id`        INT UNSIGNED NOT NULL,
+    `redirect_uri`   VARCHAR(500) NOT NULL,
+    `code_challenge` CHAR(43) NOT NULL,
+    `scope`          VARCHAR(100) NOT NULL,
+    `grant_id`       INT UNSIGNED DEFAULT NULL,
+    `expires_at`     DATETIME NOT NULL,
+    `used_at`        DATETIME DEFAULT NULL,
+    FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`client_id`) REFERENCES `oauth_clients`(`client_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `oauth_tokens` (
+    `token_hash` CHAR(64) NOT NULL PRIMARY KEY,
+    `grant_id`   INT UNSIGNED NOT NULL,
+    `kind`       ENUM('access','refresh') NOT NULL,
+    `expires_at` DATETIME NOT NULL,
+    `used_at`    DATETIME DEFAULT NULL,
+    FOREIGN KEY (`grant_id`) REFERENCES `oauth_grants`(`id`) ON DELETE CASCADE,
+    INDEX `idx_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 SET FOREIGN_KEY_CHECKS = 1;

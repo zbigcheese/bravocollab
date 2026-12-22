@@ -328,6 +328,11 @@ echo "Google Calendar: synced {$gcalSummary['users']} user(s) — "
    . "{$gcalSummary['deleted']} removed, {$gcalSummary['failed']} failed, "
    . "{$gcalSummary['entity_failed']} event(s) rejected.\n";
 
+// Expired AI-assistant (OAuth) codes and tokens.
+require_once __DIR__ . '/core/OAuthServer.php';
+$oauthPruned = OAuthServer::prune();
+echo "Pruned {$oauthPruned} expired AI-assistant codes/tokens.\n";
+
 echo "Cron job complete.\n";
 
 } catch (Throwable $e) {

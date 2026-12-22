@@ -91,6 +91,8 @@ $pageMap = [
     'settings_calendar'   => 'settings/calendar.php',
     'whats_next'          => 'whats_next/index.php',
     'search'              => 'search/index.php',
+    'settings_ai'         => 'settings/ai.php',
+    'oauth_authorize'     => 'oauth/authorize.php',
     'google_connect'    => 'google/connect.php',
     'google_callback'   => 'google/callback.php',
 ];
@@ -104,7 +106,7 @@ $viewFile = __DIR__ . '/views/' . $pageMap[$page];
 // Pages that perform a server-side redirect (HTTP 302) and must NOT have
 // the HTML layout flushed first — once any output is emitted, header() calls
 // silently fail.
-$layoutLessPages = ['google_connect', 'google_callback'];
+$layoutLessPages = ['google_connect', 'google_callback', 'oauth_authorize'];
 
 // For authenticated pages, wrap in layout
 if (in_array($page, $publicPages, true) || in_array($page, $layoutLessPages, true)) {

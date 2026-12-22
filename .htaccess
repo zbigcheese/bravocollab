@@ -18,6 +18,14 @@ Options -Indexes
     RewriteRule ^sql/ - [F,L]
     RewriteRule ^views/ - [F,L]
     RewriteRule ^sessions/ - [F,L]
+
+    # MCP server (Claude / ChatGPT connector) + its OAuth endpoints.
+    # Apache hides the Authorization header from PHP unless it is passed on.
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule ^mcp/?$ mcp.php [E=HTTP_AUTHORIZATION:%{HTTP:Authorization},L]
+    RewriteRule ^mcp/?$ mcp.php [L]
+    RewriteRule ^oauth/(authorize|decide|token|register|revoke)$ oauth.php [L]
+    RewriteRule ^\.well-known/oauth-(protected-resource|authorization-server)(/mcp)?$ oauth.php [L]
 </IfModule>
 
 # Block sensitive file extensions

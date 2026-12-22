@@ -18,6 +18,7 @@ class Router
         'search'       => 'SearchController',
         'tasks'        => 'TaskController',
         'video'        => 'VideoController',
+        'ai'           => 'AiConnectionController',
     ];
 
     public static function dispatch(): void

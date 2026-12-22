@@ -121,6 +121,20 @@ class Auth
         return $user;
     }
 
+    /**
+     * Act as $user for this request only — no session, no cookie. Used by the
+     * MCP endpoint after it has verified a bearer token. The row must be fresh
+     * from the DB so role changes apply immediately.
+     */
+    public static function actAs(array $user): void
+    {
+        $_SESSION = [
+            'user_id'   => (int) $user['id'],
+            'user_role' => $user['role'],
+            'user_name' => $user['display_name'],
+        ];
+    }
+
     public static function logout(): void
     {
         // Invalidate the current remember-me token (if any) before tearing down the session.

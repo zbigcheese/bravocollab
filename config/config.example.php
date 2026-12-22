@@ -50,5 +50,9 @@ return [
     'video_max_upload_size' => 60 * 1024 * 1024, // rendered MP4 (PHP upload_max_filesize must allow it)
     'video_brand_domain'    => 'bravo.org.rs',
 
+    // MCP server at <base_url>/mcp — lets each user connect Claude or ChatGPT
+    // to their own account. Set to false to switch it off for everyone.
+    'mcp_enabled' => true,
+
     'debug' => false,
 ];

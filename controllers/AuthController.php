@@ -219,6 +219,15 @@ class AuthController extends Controller
         $db->prepare('UPDATE `users` SET `password_hash` = :hash WHERE `email` = :email')
            ->execute(['hash' => Auth::hashPassword($password), 'email' => $reset['email']]);
 
+        // A reset may mean the account was compromised — cut off any connected
+        // AI assistants too; the owner can reconnect them.
+        try {
+            require_once __DIR__ . '/../core/OAuthServer.php';
+            OAuthServer::revokeAllForEmail($reset['email']);
+        } catch (Throwable $e) {
+            error_log('revokeAllForEmail failed: ' . $e->getMessage());
+        }
+
         // Mark token as used
         $db->prepare('UPDATE `password_resets` SET `used_at` = NOW() WHERE `id` = :id')
            ->execute(['id' => $reset['id']]);

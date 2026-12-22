@@ -3,8 +3,58 @@
 require_once __DIR__ . '/Auth.php';
 require_once __DIR__ . '/../config/constants.php';
 
+/** Thrown instead of emitting an error response while running in-process. */
+class InternalCallException extends RuntimeException
+{
+}
+
 class Controller
 {
+    // ------------------------------------------------------------
+    // In-process calls (used by the MCP server, see core/McpTools.php)
+    //
+    // Lets other server code run a controller action as the current user and
+    // get its result back as an array, so permissions, notifications, SSE and
+    // calendar sync behave exactly as they do for a click in the web app.
+    // CSRF and HTTP-method checks are skipped: the caller authenticated with
+    // a bearer token, which a browser never attaches on its own.
+    // ------------------------------------------------------------
+
+    /** @var array{body:array,response:array}|null non-null while a call runs */
+    private static ?array $internal = null;
+    /** @var array<int,array{0:string,1:int[]}> syncs postponed to flushDeferredSyncs() */
+    private static array $deferredSyncs = [];
+
+    /**
+     * @param string $method camelCase controller method
+     * @param array  $body   what the web client would POST as JSON
+     * @param array  $query  what the web client would send in the URL
+     * @throws InternalCallException carrying the action's error + HTTP status
+     */
+    public static function callInternal(string $method, array $body = [], array $query = []): array
+    {
+        $savedGet = $_GET;
+        $_GET = $query;
+        self::$internal = ['body' => $body, 'response' => []];
+        try {
+            (new static())->$method();
+            return self::$internal['response'];
+        } finally {
+            self::$internal = null;
+            $_GET = $savedGet;
+        }
+    }
+
+    /** Run Google syncs postponed by in-process calls. Call after responding. */
+    public static function flushDeferredSyncs(): void
+    {
+        $queue = self::$deferredSyncs;
+        self::$deferredSyncs = [];
+        foreach ($queue as [$type, $ids]) {
+            self::runGoogleSync($type, $ids);
+        }
+    }
+
     protected function requireAuth(): void
     {
         if (!Auth::isLoggedIn()) {
@@ -107,6 +157,7 @@ class Controller
 
     protected function validateCSRF(): void
     {
+        if (self::$internal !== null) return;
         $token = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
         if (empty($token) || !hash_equals(Auth::csrfToken(), $token)) {
             $this->json(['error' => 'Invalid CSRF token'], 403);
@@ -116,6 +167,13 @@ class Controller
 
     protected function json(array $data, int $status = 200): void
     {
+        if (self::$internal !== null) {
+            if ($status >= 400) {
+                throw new InternalCallException((string) ($data['error'] ?? 'Request failed'), $status);
+            }
+            self::$internal['response'] = $data;
+            return;
+        }
         http_response_code($status);
         header('Content-Type: application/json');
         echo json_encode($data, JSON_UNESCAPED_UNICODE);
@@ -128,6 +186,7 @@ class Controller
 
     protected function getJSON(): array
     {
+        if (self::$internal !== null) return self::$internal['body'];
         $raw = file_get_contents('php://input');
         $data = json_decode($raw, true);
         return is_array($data) ? $data : [];
@@ -135,6 +194,7 @@ class Controller
 
     protected function requirePost(): void
     {
+        if (self::$internal !== null) return;
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
             $this->json(['error' => 'POST method required'], 405);
             exit;
@@ -143,6 +203,7 @@ class Controller
 
     protected function requireGet(): void
     {
+        if (self::$internal !== null) return;
         if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
             $this->json(['error' => 'GET method required'], 405);
             exit;
@@ -350,6 +411,11 @@ class Controller
         $ids = array_values(array_unique(array_map('intval', (array) $entityIds)));
         if (!$ids) return;
 
+        if (self::$internal !== null) {
+            self::$deferredSyncs[] = [$type, $ids];
+            return;
+        }
+
         if (function_exists('fastcgi_finish_request')) {
             @fastcgi_finish_request();
         } else {
@@ -360,6 +426,12 @@ class Controller
             }
             @flush();
         }
+        self::runGoogleSync($type, $ids);
+    }
+
+    /** @param int[] $ids */
+    private static function runGoogleSync(string $type, array $ids): void
+    {
         try {
             require_once __DIR__ . '/GoogleCalendar.php';
             foreach ($ids as $entityId) {

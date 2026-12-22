@@ -38,6 +38,12 @@ class SchemaUpgrades
         } catch (Throwable $e) {
             error_log('Features::ensureSchema failed: ' . $e->getMessage());
         }
+        try {
+            require_once __DIR__ . '/OAuthServer.php';
+            OAuthServer::ensureSchema();
+        } catch (Throwable $e) {
+            error_log('OAuthServer::ensureSchema failed: ' . $e->getMessage());
+        }
         try { self::ensureVideoTables(); } catch (Throwable $e) {
             error_log('ensureVideoTables failed: ' . $e->getMessage());
         }
