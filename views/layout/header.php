@@ -17,6 +17,7 @@ $_userFeatures = Auth::isLoggedIn() ? Features::forUser((int) Auth::userId()) : 
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <?php echo CSRF::metaTag(); ?>
     <meta name="user-id" content="<?php echo (int) (Auth::userId() ?? 0); ?>">
+    <meta name="user-is-admin" content="<?php echo Auth::isAdmin() ? '1' : '0'; ?>">
     <meta name="user-features" content="<?php echo htmlspecialchars(implode(',', $_userFeatures), ENT_QUOTES); ?>">
     <meta name="theme-color" content="#F16820">
     <link rel="icon" type="image/png" href="<?php echo asset_url('public/img/favicon.png'); ?>">

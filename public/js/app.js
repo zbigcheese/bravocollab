@@ -4,6 +4,8 @@
 const App = {
     csrfToken: document.querySelector('meta[name="csrf-token"]')?.content || '',
     userId: parseInt(document.querySelector('meta[name="user-id"]')?.content || '0'),
+    // Site admins may edit what other users created (server-enforced too).
+    isAdmin: document.querySelector('meta[name="user-is-admin"]')?.content === '1',
     features: (document.querySelector('meta[name="user-features"]')?.content || '').split(',').filter(Boolean),
 
     hasFeature(key) {

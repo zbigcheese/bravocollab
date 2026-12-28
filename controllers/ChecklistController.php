@@ -65,6 +65,8 @@ class ChecklistController extends Controller
         $db->prepare('UPDATE checklists SET title = :title WHERE id = :id')
            ->execute(['title' => $title, 'id' => $id]);
 
+        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => (int) $checklist['card_id']]);
+
         $this->json(['success' => true]);
     }
 

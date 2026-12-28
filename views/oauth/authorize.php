@@ -69,7 +69,7 @@ header('Cache-Control: no-store');
                 <label class="consent-option">
                     <input type="radio" name="access" value="write" checked>
                     <span>Read and edit
-                        <small>Can also create and change cards and tasks and post comments under your name. It cannot delete anything.</small></span>
+                        <small>Can also create and change what you can change yourself, such as cards, tasks and comments, under your name. It cannot delete anything.</small></span>
                 </label>
                 <?php endif; ?>
                 <label class="consent-option">

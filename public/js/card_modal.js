@@ -19,11 +19,12 @@ const CardModal = {
         return Boolean(typeof Board !== 'undefined' && Board.isPersonal);
     },
 
-    // True when the current user created this card. Title and description
-    // edits are restricted to the creator (server-enforced; this is the
-    // matching UI gate to hide controls that would only 403).
-    isOwnCard() {
+    // Title and description can be edited by the card's creator and by site
+    // admins (server-enforced; this is the matching UI gate to hide controls
+    // that would only 403).
+    canEditCard() {
         if (!this.currentCard) return false;
+        if (App.isAdmin) return true;
         const creator = this.currentCard.created_by;
         if (creator == null) return false;
         return parseInt(creator) === App.userId;
@@ -93,7 +94,7 @@ const CardModal = {
                 <div class="modal-header">
                     ${archivedLabel}
                     <input type="checkbox" class="card-detail-complete-check" id="cardCompleteCheck"${c.due_complete == 1 ? ' checked' : ''} title="Mark as complete" aria-label="Mark as complete">
-                    <textarea class="card-detail-title" id="cardTitle" rows="1"${this.isOwnCard() ? '' : ' readonly title="Only the card creator can edit the title"'}>${App.escapeHtml(c.title)}</textarea>
+                    <textarea class="card-detail-title" id="cardTitle" rows="1"${this.canEditCard() ? '' : ' readonly title="Only the card creator or an administrator can edit the title"'}>${App.escapeHtml(c.title)}</textarea>
                     <button class="modal-close" id="closeCardModal">&times;</button>
                 </div>
                 <div class="card-detail-sidebar-backdrop" id="cardDetailSidebarBackdrop"></div>
@@ -232,9 +233,9 @@ const CardModal = {
     renderDescriptionSection() {
         const c = this.currentCard;
         const hasDesc = c.description && c.description.trim();
-        const editable = this.isOwnCard();
+        const editable = this.canEditCard();
 
-        // Read-only path for non-creators: show the description if it exists,
+        // Read-only path for everyone else: show the description if it exists,
         // otherwise hide the section entirely (no point inviting an edit
         // they can't perform).
         if (!editable) {
@@ -423,7 +424,7 @@ const CardModal = {
         // mislead.
         const canReply = depth < 2;
 
-        // Edit and Delete are strictly own-comments — admins included. Server
+        // Edit and Delete are for the comment's author and site admins. Server
         // enforces this. The client-side check is purely a UX hint that hides
         // buttons we know won't work — so if EITHER side of the comparison is
         // unreliable (App.userId not yet populated, or user_id absent from
@@ -433,13 +434,13 @@ const CardModal = {
         const myId       = parseInt(App.userId);
         const authorId   = cm.user_id != null ? parseInt(cm.user_id) : NaN;
         const haveBoth   = Number.isFinite(myId) && myId > 0 && Number.isFinite(authorId);
-        const isOwn      = !haveBoth || authorId === myId;
-        const editBtn    = isOwn ? `<button class="edit-comment" data-comment-id="${cm.id}">Edit</button>` : '';
-        const deleteBtn  = isOwn ? `<button class="delete-comment" data-comment-id="${cm.id}">Delete</button>` : '';
+        const canModify  = App.isAdmin || !haveBoth || authorId === myId;
+        const editBtn    = canModify ? `<button class="edit-comment" data-comment-id="${cm.id}">Edit</button>` : '';
+        const deleteBtn  = canModify ? `<button class="delete-comment" data-comment-id="${cm.id}">Delete</button>` : '';
 
         const atts = Array.isArray(cm.attachments) ? cm.attachments : [];
         const attsHtml = atts.length
-            ? `<div class="comment-attachments">${atts.map(a => this.renderCommentAttachment(a, isOwn)).join('')}</div>`
+            ? `<div class="comment-attachments">${atts.map(a => this.renderCommentAttachment(a, canModify)).join('')}</div>`
             : '';
 
         return `
@@ -466,8 +467,8 @@ const CardModal = {
     // thumbnails open the lightbox (which scans both card-level and
     // comment-level images). Non-images get the same icon-tile treatment as
     // card attachments but in a tighter layout.
-    renderCommentAttachment(a, isOwn) {
-        const delBtn = isOwn
+    renderCommentAttachment(a, canModify) {
+        const delBtn = canModify
             ? `<button class="comment-attach-delete delete-attachment" data-attachment-id="${a.id}" title="Remove" aria-label="Remove">&times;</button>`
             : '';
         if (a.is_image) {
@@ -585,12 +586,12 @@ const CardModal = {
             }
         });
 
-        // Title edit — creator-only. Server enforces the same rule, but
+        // Title edit — creator or admin. Server enforces the same rule, but
         // we short-circuit here so the readonly textarea can't accidentally
         // 403 if the user manages to dispatch a change event.
         const titleEl = document.getElementById('cardTitle');
         titleEl.addEventListener('blur', async () => {
-            if (!this.isOwnCard()) return;
+            if (!this.canEditCard()) return;
             const newTitle = titleEl.value.trim();
             if (newTitle && newTitle !== c.title) {
                 this.suppressSSE();
@@ -1245,11 +1246,18 @@ const CardModal = {
     },
 
     async deleteComment(commentId) {
+        // Only an admin gets here for someone else's comment.
+        const comment = this.currentCard.comments.find(cm => cm.id === commentId);
+        if (comment && parseInt(comment.user_id) !== App.userId
+            && !confirm(`Delete this comment by ${comment.author_name}? Replies to it are deleted too.`)) return;
         this.suppressSSE();
         try {
             await App.api('comments.delete', { id: commentId });
             this.currentCard.comments = this.currentCard.comments.filter(cm => cm.id !== commentId);
-            document.querySelector(`.comment-item[data-comment-id="${commentId}"]`)?.remove();
+            const el = document.querySelector(`.comment-item[data-comment-id="${commentId}"]`);
+            // The server deletes the replies along with the comment.
+            if (el?.nextElementSibling?.matches('.comment-replies')) el.nextElementSibling.remove();
+            el?.remove();
             this.refreshBoardCard();
         } catch (e) {
             App.showToast(e.message, 'error');

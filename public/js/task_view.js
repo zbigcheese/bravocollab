@@ -245,8 +245,9 @@ const TaskView = {
 
     taskPageHtml(task) {
         const me = App.userId;
-        const creatorIsMe = parseInt(task.created_by) === me;
-        const canEdit = creatorIsMe; // server allows admins too, but UI doesn't need to advertise that
+        // Author or site admin — same rule as the server.
+        const canModify = (authorId) => App.isAdmin || parseInt(authorId) === me;
+        const canEdit = canModify(task.created_by);
         const myAssignment = (task.assignees || []).find(a => parseInt(a.id) === me);
         const isAssigned = !!myAssignment;
         const accepted = myAssignment && myAssignment.accepted_at;
@@ -270,11 +271,11 @@ const TaskView = {
             : '<div class="task-empty">No sub-tasks.</div>';
 
         const attsHtml = (task.attachments || []).length
-            ? task.attachments.map(a => this.attachmentHtml(a, parseInt(a.user_id) === me)).join('')
+            ? task.attachments.map(a => this.attachmentHtml(a, canModify(a.user_id))).join('')
             : '<div class="task-empty">No attachments.</div>';
 
         const commentsHtml = (task.comments || []).length
-            ? task.comments.map(c => this.commentHtml(c, parseInt(c.user_id) === me)).join('')
+            ? task.comments.map(c => this.commentHtml(c, canModify(c.user_id))).join('')
             : '<div class="task-empty">No comments yet.</div>';
 
         const completeCheck = `
@@ -357,12 +358,12 @@ const TaskView = {
         `;
     },
 
-    attachmentHtml(a, isOwn) {
+    attachmentHtml(a, canModify) {
         const isImg = parseInt(a.is_image) === 1;
         const thumb = isImg
             ? `<img class="task-attach-thumb" src="api.php?action=tasks.download_attachment&id=${a.id}&thumb=1" alt="">`
             : `<div class="task-attach-icon">${(a.original_name.split('.').pop() || '').toUpperCase().slice(0,4)}</div>`;
-        const delBtn = isOwn
+        const delBtn = canModify
             ? `<button class="task-attach-del" data-task-attach-id="${a.id}" title="Delete">&times;</button>`
             : '';
         return `
@@ -377,10 +378,10 @@ const TaskView = {
         `;
     },
 
-    commentHtml(c, isOwn) {
+    commentHtml(c, canModify) {
         const atts = Array.isArray(c.attachments) ? c.attachments : [];
         const attsHtml = atts.length
-            ? `<div class="comment-attachments">${atts.map(a => this.attachmentInCommentHtml(a, isOwn)).join('')}</div>`
+            ? `<div class="comment-attachments">${atts.map(a => this.attachmentInCommentHtml(a, canModify)).join('')}</div>`
             : '';
         return `
             <div class="task-comment" data-comment-id="${c.id}">
@@ -392,7 +393,7 @@ const TaskView = {
                     </div>
                     <div class="task-comment-text">${this.formatCommentBody(c.body)}</div>
                     ${attsHtml}
-                    ${isOwn ? `<div class="task-comment-actions">
+                    ${canModify ? `<div class="task-comment-actions">
                         <button class="task-comment-edit" data-comment-id="${c.id}">Edit</button>
                         <button class="task-comment-delete" data-comment-id="${c.id}">Delete</button>
                     </div>` : ''}
@@ -421,10 +422,10 @@ const TaskView = {
      * (opens the per-task lightbox); non-images are a downloadable file
      * tile. The owner gets a remove (×) button overlaid on hover.
      */
-    attachmentInCommentHtml(a, isOwn) {
+    attachmentInCommentHtml(a, canModify) {
         const isImg = parseInt(a.is_image) === 1;
         const url = `api.php?action=tasks.download_attachment&id=${a.id}`;
-        const delBtn = isOwn
+        const delBtn = canModify
             ? `<button class="comment-attach-delete task-attach-comment-del" data-task-attach-id="${a.id}" title="Remove" aria-label="Remove">&times;</button>`
             : '';
         if (isImg) {
@@ -473,7 +474,7 @@ const TaskView = {
             });
         });
 
-        // Title edit on blur (creator only — server enforces too).
+        // Title edit on blur (creator or admin — server enforces too).
         const titleEl = page.querySelector('#taskTitleInput');
         if (titleEl && !titleEl.readOnly) {
             titleEl.addEventListener('blur', async () => {

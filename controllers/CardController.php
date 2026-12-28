@@ -137,9 +137,9 @@ class CardController extends Controller
         }
         $this->requireBoardAccess($boardId);
 
-        // Title and description are creator-only edits. Other fields
-        // (due_date, due_complete, start_date) stay open to anyone with
-        // board access — they're operational, not authorial.
+        // Title and description can be edited by the card's creator and by
+        // site admins. Other fields (due_date, due_complete, start_date) stay
+        // open to anyone with board access — they're operational, not authorial.
         $editsTitleOrDesc = isset($data['title']) || array_key_exists('description', $data);
         if ($editsTitleOrDesc) {
             $existing = $this->cardModel->find($cardId);
@@ -147,8 +147,8 @@ class CardController extends Controller
                 $this->json(['error' => 'Card not found'], 404);
                 return;
             }
-            if ((int) $existing['created_by'] !== Auth::userId()) {
-                $this->json(['error' => 'Only the card creator can edit the title or description'], 403);
+            if ((int) $existing['created_by'] !== Auth::userId() && !Auth::isAdmin()) {
+                $this->json(['error' => 'Only the card creator or an administrator can edit the title or description'], 403);
                 return;
             }
         }

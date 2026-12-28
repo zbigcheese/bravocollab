@@ -24,7 +24,7 @@ require_once __DIR__ . '/core/McpTools.php';
 const MCP_MODERN        = '2026-07-28';
 const MCP_LEGACY        = ['2025-11-25', '2025-06-18'];
 const MCP_META_VERSION  = 'io.modelcontextprotocol/protocolVersion';
-const MCP_SERVER_INFO   = ['name' => 'bravocollab', 'title' => 'BravoCollab', 'version' => '1.0.0'];
+const MCP_SERVER_INFO   = ['name' => 'bravocollab', 'title' => 'BravoCollab', 'version' => '1.1.0'];
 const MCP_MAX_BODY      = 1048576;
 
 function mcp_send(int $status, ?array $body): void

@@ -198,10 +198,12 @@ class CommentController extends Controller
             return;
         }
 
-        // Editing is strictly own-comments — admins included. Admins can
-        // still delete (handled in delete()) but never rewrite someone
-        // else's words under their own name.
-        if ((int) $comment['user_id'] !== Auth::userId()) {
+        // Checked before the author rule: admins may edit anyone's comment,
+        // but not on someone else's personal board.
+        $boardId = $this->getBoardIdForCard($comment['card_id']);
+        $this->requireBoardAccess($boardId);
+
+        if ((int) $comment['user_id'] !== Auth::userId() && !Auth::isAdmin()) {
             $this->json(['error' => 'You can only edit your own comments'], 403);
             return;
         }
@@ -209,7 +211,6 @@ class CommentController extends Controller
         $db->prepare('UPDATE comments SET body = :body, is_edited = 1 WHERE id = :id')
            ->execute(['body' => $body, 'id' => $commentId]);
 
-        $boardId = $this->getBoardIdForCard($comment['card_id']);
         $this->publishSSE($boardId, SSE_COMMENT_UPDATED, ['comment_id' => $commentId, 'card_id' => $comment['card_id']]);
 
         $this->json(['success' => true]);
@@ -234,16 +235,17 @@ class CommentController extends Controller
             return;
         }
 
-        // Strictly own-comments — admins included. Same rationale as edit:
-        // even moderators shouldn't silently remove someone else's words.
-        if ((int) $comment['user_id'] !== Auth::userId()) {
+        // Same rule as update(): author or admin, within board access.
+        $boardId = $this->getBoardIdForCard($comment['card_id']);
+        $this->requireBoardAccess($boardId);
+
+        if ((int) $comment['user_id'] !== Auth::userId() && !Auth::isAdmin()) {
             $this->json(['error' => 'You can only delete your own comments'], 403);
             return;
         }
 
         $db->prepare('DELETE FROM comments WHERE id = :id')->execute(['id' => $commentId]);
 
-        $boardId = $this->getBoardIdForCard($comment['card_id']);
         $this->publishSSE($boardId, SSE_COMMENT_DELETED, ['comment_id' => $commentId, 'card_id' => $comment['card_id']]);
 
         $this->json(['success' => true]);

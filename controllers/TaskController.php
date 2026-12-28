@@ -4,8 +4,8 @@
  * their own assignees, due date, attachments, and comment thread.
  *
  * Authorization mirrors the card layer: board membership (or admin) gives
- * full access. The card creator and site admins can edit any task's title
- * or description; everyone else can only edit tasks they created. Accepting
+ * full access. Site admins can edit any task's title or description;
+ * everyone else can only edit tasks they created. Accepting
  * a task is an assignee-only action (admins cannot accept on someone else's
  * behalf — the whole point of acceptance is the assignee's own ack).
  *
@@ -156,15 +156,15 @@ class TaskController extends Controller
         $boardId = $this->getBoardIdForCard((int) $task['card_id']);
         $this->requireBoardAccess($boardId);
 
-        // Title/description are creator-only edits (admins included, but only
-        // the task's own creator OR a site admin). Operational fields
+        // Title/description can be edited by the task's creator and by site
+        // admins. Operational fields
         // (due_date, is_complete) are open to anyone with board access.
         $editsAuthorial = isset($data['title']) || array_key_exists('description', $data);
         if ($editsAuthorial
             && (int) $task['created_by'] !== Auth::userId()
             && !Auth::isAdmin()
         ) {
-            $this->json(['error' => 'Only the task creator can edit the title or description'], 403);
+            $this->json(['error' => 'Only the task creator or an administrator can edit the title or description'], 403);
             return;
         }
 
@@ -234,7 +234,7 @@ class TaskController extends Controller
 
         // Only the creator OR a site admin can delete (matches card-comment policy).
         if ((int) $task['created_by'] !== Auth::userId() && !Auth::isAdmin()) {
-            $this->json(['error' => 'Only the task creator can delete this task'], 403);
+            $this->json(['error' => 'Only the task creator or an administrator can delete this task'], 403);
             return;
         }
 
