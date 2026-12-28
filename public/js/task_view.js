@@ -27,23 +27,42 @@ const TaskView = {
     openTask: null,
     // Stack of task IDs the user navigated into — feeds the back button.
     navStack: [],
-    // Per-task-page staged file lists keyed by task id. Stored on the
-    // instance so re-renders during the same session don't drop pending
-    // files. Cleared when the task page closes.
+    // Files waiting for their comment to be sent, keyed by task id. They
+    // survive re-renders and closing the card, but not a page reload.
     _stagedFiles: {},
+    // Counts page changes, so a slow response can't reopen a page the user
+    // has already left.
+    _nav: 0,
+    _loading: 0,
+
+    // Our own changes come back as SSE events; the page is refreshed right
+    // after the call anyway, so skip those like the card modal does.
+    post(action, data) {
+        CardModal.suppressSSE();
+        return App.api(action, data);
+    },
+
+    uploadFile(action, formData) {
+        CardModal.suppressSSE();
+        return App.upload(action, formData);
+    },
 
     bootstrap(card, boardMembers) {
+        const sameCard = this.cardId === parseInt(card.id);
+        const lastTask = sameCard ? this.openTask : null;
         this.cardId = parseInt(card.id);
         this.boardId = parseInt(card.board_id || (typeof Board !== 'undefined' ? Board.boardId : 0));
         this.boardMembers = boardMembers || [];
         this.coordinatorId = card.coordinator ? parseInt(card.coordinator.id) : null;
         this.openTaskId = null;
         this.openTask = null;
-        this.navStack = [];
-        this._stagedFiles = {};
+        this._nav++;
 
         document.getElementById('taskAddRootBtn')?.addEventListener('click', () => this.addRootTask());
 
+        // Re-render of the same card: show what we had while fresh data loads,
+        // so nothing jumps under the user.
+        if (sameCard) this.renderRootList();
         this.refresh();
 
         // Deep-link support: if the URL carries `?task=N`, jump straight to
@@ -51,10 +70,17 @@ const TaskView = {
         // notification clicks (which set the URL before opening the card),
         // and refresh on a task page. `openTaskPage` re-fetches via the
         // tasks.get endpoint so it doesn't need the root list to be loaded.
-        try {
-            const urlTaskId = parseInt(new URL(window.location).searchParams.get('task') || '0');
-            if (urlTaskId) this.openTaskPage(urlTaskId, /*push*/ false);
-        } catch (e) { /* ignore */ }
+        const urlTaskId = parseInt(new URL(window.location).searchParams.get('task') || '0');
+        // A re-render of the same card keeps the way back to the parent task.
+        if (!sameCard || !urlTaskId) this.navStack = [];
+        if (urlTaskId) {
+            if (lastTask && parseInt(lastTask.id) === urlTaskId) {
+                this.openTaskId = urlTaskId;
+                this.openTask = lastTask;
+                this.renderTaskPage(lastTask);
+            }
+            this.openTaskPage(urlTaskId, /*push*/ false);
+        }
     },
 
     async refresh() {
@@ -62,8 +88,9 @@ const TaskView = {
             const res = await App.api('tasks.list', { card_id: this.cardId }, 'GET');
             this.tasks = res.tasks || [];
             this.renderRootList();
-            // Keep the currently-open task page in sync.
-            if (this.openTaskId) {
+            // Keep the currently-open task page in sync, unless the user is
+            // on the way to another one.
+            if (this.openTaskId && !this._loading) {
                 this.openTaskPage(this.openTaskId, /*push*/ false);
             }
         } catch (e) {
@@ -90,6 +117,9 @@ const TaskView = {
                 this.openTaskPage(id, /*push*/ true);
             });
         });
+        el.querySelectorAll('.task-accept-btn').forEach(btn => {
+            btn.addEventListener('click', () => this.acceptTask(parseInt(btn.dataset.taskId)));
+        });
     },
 
     rowHtml(t) {
@@ -106,6 +136,7 @@ const TaskView = {
             : '';
         const counts = [];
         if (t.child_count > 0)       counts.push(`<span title="Sub-tasks">${t.child_count} sub</span>`);
+        if (t.item_count > 0)        counts.push(`<span title="Checklist items">&#9745; ${t.item_done_count}/${t.item_count}</span>`);
         if (t.comment_count > 0)     counts.push(`<span title="Comments">&#128172; ${t.comment_count}</span>`);
         if (t.attachment_count > 0)  counts.push(`<span title="Attachments">&#128206; ${t.attachment_count}</span>`);
         const completeCls = parseInt(t.is_complete) === 1 ? ' is-complete' : '';
@@ -136,7 +167,7 @@ const TaskView = {
         const title = prompt('Task title:');
         if (!title || !title.trim()) return;
         try {
-            await App.api('tasks.create', { card_id: this.cardId, title: title.trim() });
+            await this.post('tasks.create', { card_id: this.cardId, title: title.trim() });
             await this.refresh();
         } catch (e) {
             App.showToast(e.message || 'Failed to create task', 'error');
@@ -145,10 +176,11 @@ const TaskView = {
 
     // ---- Task page (full-bleed inside the modal) ----
     async openTaskPage(taskId, push) {
+        const nav = this._loading = ++this._nav;
         try {
             const res = await App.api('tasks.get', { id: taskId }, 'GET');
             const task = res.task;
-            if (!task) return;
+            if (!task || nav !== this._nav) return;
 
             if (push && this.openTaskId && this.openTaskId !== taskId) {
                 this.navStack.push(this.openTaskId);
@@ -159,7 +191,9 @@ const TaskView = {
             this.renderTaskPage(task);
             this.syncUrl(this.openTaskId);
         } catch (e) {
-            App.showToast(e.message || 'Failed to open task', 'error');
+            if (nav === this._nav) App.showToast(e.message || 'Failed to open task', 'error');
+        } finally {
+            if (this._loading === nav) this._loading = 0;
         }
     },
 
@@ -179,12 +213,10 @@ const TaskView = {
     },
 
     closeTaskPage() {
+        this._nav++;
         this.openTaskId = null;
         this.openTask = null;
         this.navStack = [];
-        // Drop any files staged for this session — they were never uploaded
-        // and have no on-disk presence to clean up.
-        this._stagedFiles = {};
         const overlay = document.getElementById('cardDetailModal');
         const existing = overlay?.querySelector('#taskPage');
         if (existing) existing.remove();
@@ -194,6 +226,8 @@ const TaskView = {
         if (sidebar) sidebar.style.display = '';
         // Drop ?task= so the URL reflects "card only" once again.
         this.syncUrl(null);
+        // The list on the card may be out of date after changes on the page.
+        this.refresh();
     },
 
     goBack() {
@@ -224,8 +258,18 @@ const TaskView = {
             body.appendChild(page);
         }
 
+        Drafts.captureFocus();
         page.innerHTML = this.taskPageHtml(task);
         this.bindTaskPageEvents(page, task);
+
+        // Put unsent text back, opening the form it was typed in.
+        CardModal.attachChecklistDrafts();
+        if (page.querySelector('#taskEditDescBtn') && Drafts.wantOpen(`task:${task.id}:desc`)) {
+            this.editDescriptionInline(task, false);
+        }
+        (task.comments || []).filter(c => Drafts.wantOpen(`task-comment-edit:${c.id}`))
+            .forEach(c => this.editComment(task, parseInt(c.id), false));
+        Drafts.restoreFocus();
     },
 
     breadcrumbHtml(task) {
@@ -269,6 +313,11 @@ const TaskView = {
         const childrenHtml = (task.children || []).length
             ? task.children.map(c => this.rowHtml(c)).join('')
             : '<div class="task-empty">No sub-tasks.</div>';
+
+        // Same markup as on the card; CardModal's delegated handlers do the rest.
+        const checklistsHtml = (task.checklists || []).length
+            ? task.checklists.map(cl => CardModal.renderSingleChecklist(cl)).join('')
+            : '<div class="task-empty">No checklists.</div>';
 
         const attsHtml = (task.attachments || []).length
             ? task.attachments.map(a => this.attachmentHtml(a, canModify(a.user_id))).join('')
@@ -327,6 +376,13 @@ const TaskView = {
                 </div>
                 <div class="task-children-list" id="taskChildrenList">${childrenHtml}</div>
             </div>`}
+
+            <div class="task-page-section">
+                <div class="task-section-header"><h4>Checklists</h4>
+                    <button class="btn btn-sm btn-secondary" id="taskAddChecklistBtn">+ Add checklist</button>
+                </div>
+                <div id="taskChecklists">${checklistsHtml}</div>
+            </div>
 
             <div class="task-page-section">
                 <div class="task-section-header"><h4>Attachments</h4>
@@ -481,7 +537,7 @@ const TaskView = {
                 const v = titleEl.value.trim();
                 if (!v || v === task.title) return;
                 try {
-                    await App.api('tasks.update', { id: task.id, title: v });
+                    await this.post('tasks.update', { id: task.id, title: v });
                     task.title = v;
                 } catch (e) {
                     titleEl.value = task.title;
@@ -496,7 +552,7 @@ const TaskView = {
         // Complete toggle.
         page.querySelector('#taskCompleteCheck')?.addEventListener('change', async (e) => {
             try {
-                await App.api('tasks.update', { id: task.id, is_complete: e.target.checked });
+                await this.post('tasks.update', { id: task.id, is_complete: e.target.checked });
                 task.is_complete = e.target.checked ? 1 : 0;
             } catch (err) {
                 e.target.checked = !e.target.checked;
@@ -508,7 +564,7 @@ const TaskView = {
         page.querySelector('#taskSetDueBtn')?.addEventListener('click', () => this.showTaskDuePicker(task));
         page.querySelector('#taskClearDueBtn')?.addEventListener('click', async () => {
             try {
-                await App.api('tasks.update', { id: task.id, due_date: null });
+                await this.post('tasks.update', { id: task.id, due_date: null });
                 await this.openTaskPage(task.id, false);
             } catch (e) { App.showToast(e.message, 'error'); }
         });
@@ -521,7 +577,7 @@ const TaskView = {
             const t = prompt('Sub-task title:');
             if (!t || !t.trim()) return;
             try {
-                await App.api('tasks.create', {
+                await this.post('tasks.create', {
                     card_id: this.cardId,
                     parent_task_id: task.id,
                     title: t.trim(),
@@ -529,6 +585,8 @@ const TaskView = {
                 await this.openTaskPage(task.id, false);
             } catch (e) { App.showToast(e.message, 'error'); }
         });
+
+        page.querySelector('#taskAddChecklistBtn')?.addEventListener('click', () => CardModal.addChecklist(task));
 
         // Sub-task row clicks
         page.querySelectorAll('#taskChildrenList [data-task-id]').forEach(row => {
@@ -556,7 +614,7 @@ const TaskView = {
                 e.stopPropagation();
                 const uid = parseInt(el.dataset.taskUnassign);
                 try {
-                    await App.api('tasks.unassign', { task_id: task.id, user_id: uid });
+                    await this.post('tasks.unassign', { task_id: task.id, user_id: uid });
                     await this.openTaskPage(task.id, false);
                 } catch (err) { App.showToast(err.message, 'error'); }
             });
@@ -568,7 +626,7 @@ const TaskView = {
             btn.addEventListener('click', async () => {
                 const id = parseInt(btn.dataset.taskAttachId);
                 try {
-                    await App.api('tasks.delete_attachment', { id });
+                    await this.post('tasks.delete_attachment', { id });
                     await this.openTaskPage(task.id, false);
                 } catch (e) { App.showToast(e.message, 'error'); }
             });
@@ -584,6 +642,8 @@ const TaskView = {
         const composerAttachBtn = page.querySelector('#taskCommentAttachBtn');
         const composerEmojiBtn = page.querySelector('#taskCommentEmojiBtn');
         const composerStagedEl = page.querySelector('#taskCommentStaged');
+
+        Drafts.attach(composerTextarea, `task:${task.id}:comment`);
 
         // @mention autocomplete — uses CardModal's helper which already knows
         // the boardMembers list (TaskView always runs inside an open card modal).
@@ -614,7 +674,7 @@ const TaskView = {
                 const id = parseInt(btn.dataset.commentId);
                 if (!confirm('Delete this comment?')) return;
                 try {
-                    await App.api('tasks.delete_comment', { id });
+                    await this.post('tasks.delete_comment', { id });
                     await this.openTaskPage(task.id, false);
                 } catch (e) { App.showToast(e.message, 'error'); }
             });
@@ -627,7 +687,7 @@ const TaskView = {
                 e.stopPropagation();
                 const id = parseInt(btn.dataset.taskAttachId);
                 try {
-                    await App.api('tasks.delete_attachment', { id });
+                    await this.post('tasks.delete_attachment', { id });
                     await this.openTaskPage(task.id, false);
                 } catch (err) { App.showToast(err.message || 'Failed to delete', 'error'); }
             });
@@ -647,19 +707,15 @@ const TaskView = {
         page.querySelector('#taskDeleteBtn')?.addEventListener('click', async () => {
             if (!confirm('Delete this task (and any sub-tasks)? This cannot be undone.')) return;
             try {
-                await App.api('tasks.delete', { id: task.id });
-                this.openTaskId = null;
-                this.openTask = null;
-                this.navStack = [];
+                await this.post('tasks.delete', { id: task.id });
                 this.closeTaskPage();
-                await this.refresh();
             } catch (e) { App.showToast(e.message, 'error'); }
         });
     },
 
     async acceptTask(taskId) {
         try {
-            const res = await App.api('tasks.accept', { task_id: taskId });
+            const res = await this.post('tasks.accept', { task_id: taskId });
             App.showToast(res.already_accepted ? 'Already accepted' : 'Task accepted', 'success');
             if (this.openTaskId === taskId) {
                 await this.openTaskPage(taskId, false);
@@ -689,7 +745,7 @@ const TaskView = {
             el.addEventListener('click', async () => {
                 const uid = parseInt(el.dataset.userId);
                 try {
-                    await App.api('tasks.assign', { task_id: task.id, user_id: uid });
+                    await this.post('tasks.assign', { task_id: task.id, user_id: uid });
                     modal.remove();
                     await this.openTaskPage(task.id, false);
                 } catch (e) { App.showToast(e.message, 'error'); }
@@ -717,14 +773,14 @@ const TaskView = {
             if (!dv) { App.showToast('Pick a date', 'error'); return; }
             const due = tv ? `${dv} ${tv}:00` : dv;
             try {
-                await App.api('tasks.update', { id: task.id, due_date: due });
+                await this.post('tasks.update', { id: task.id, due_date: due });
                 modal.remove();
                 await this.openTaskPage(task.id, false);
             } catch (e) { App.showToast(e.message, 'error'); }
         });
     },
 
-    editDescriptionInline(task) {
+    editDescriptionInline(task, focus = true) {
         const el = document.getElementById('taskDescription');
         if (!el) return;
         const original = task.description || '';
@@ -735,17 +791,24 @@ const TaskView = {
                 <button class="btn btn-secondary btn-sm" id="taskDescCancel">Cancel</button>
             </div>
         `;
-        document.getElementById('taskDescEditArea').focus();
+        const area = document.getElementById('taskDescEditArea');
+        const draftKey = `task:${task.id}:desc`;
+        Drafts.attach(area, draftKey, { base: original });
+        if (focus) area.focus();
         document.getElementById('taskDescSave').addEventListener('click', async () => {
             const v = document.getElementById('taskDescEditArea').value;
             try {
-                await App.api('tasks.update', { id: task.id, description: v });
+                await this.post('tasks.update', { id: task.id, description: v });
                 task.description = v;
+                Drafts.clear(draftKey);
+                area.blur(); // a focused form would be opened again
                 await this.openTaskPage(task.id, false);
             } catch (e) { App.showToast(e.message, 'error'); }
         });
         document.getElementById('taskDescCancel').addEventListener('click', () => {
             // Restore the previous description display in place.
+            Drafts.clear(draftKey);
+            area.blur();
             this.openTaskPage(task.id, false);
         });
     },
@@ -761,7 +824,7 @@ const TaskView = {
             fd.append('file', file);
             fd.append('task_id', task.id);
             try {
-                const res = await App.upload('tasks.upload_attachment', fd);
+                const res = await this.uploadFile('tasks.upload_attachment', fd);
                 if (res.error) throw new Error(res.error);
                 App.showToast('File uploaded', 'success');
                 await this.openTaskPage(task.id, false);
@@ -782,9 +845,10 @@ const TaskView = {
         if (!body) return;
 
         try {
-            const res = await App.api('tasks.add_comment', { task_id: task.id, body });
+            const res = await this.post('tasks.add_comment', { task_id: task.id, body });
             const newCommentId = res?.comment_id;
             if (ta) ta.value = '';
+            Drafts.clear(`task:${task.id}:comment`);
 
             // Drain staged files into the new comment.
             if (newCommentId && stagedList.length) {
@@ -817,7 +881,7 @@ const TaskView = {
             fd.append('task_id', this.openTaskId);
             fd.append('task_comment_id', taskCommentId);
             try {
-                const res = await App.upload('tasks.upload_attachment', fd);
+                const res = await this.uploadFile('tasks.upload_attachment', fd);
                 if (res && res.error) throw new Error(res.error);
                 if (res && res.attachment) uploaded.push(res.attachment);
             } catch (e) {
@@ -827,7 +891,7 @@ const TaskView = {
         return uploaded;
     },
 
-    editComment(task, commentId) {
+    editComment(task, commentId, focus = true) {
         const wrap = document.querySelector(`.task-comment[data-comment-id="${commentId}"] .task-comment-text`);
         if (!wrap) return;
         const c = (task.comments || []).find(x => parseInt(x.id) === commentId);
@@ -851,9 +915,11 @@ const TaskView = {
             </div>
         `;
         const ta = wrap.querySelector(`#${editId}_area`);
+        const draftKey = `task-comment-edit:${commentId}`;
         ta.value = original;
-        ta.focus();
-        ta.selectionStart = ta.selectionEnd = original.length;
+        Drafts.attach(ta, draftKey, { base: original });
+        if (focus) ta.focus();
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
 
         if (typeof CardModal !== 'undefined') {
             CardModal.initMentionAutocomplete(ta, wrap.querySelector(`#${editId}_mention`));
@@ -881,12 +947,15 @@ const TaskView = {
             const v = ta.value.trim();
             if (!v) return;
             try {
-                await App.api('tasks.update_comment', { id: commentId, body: v });
+                await this.post('tasks.update_comment', { id: commentId, body: v });
+                Drafts.clear(draftKey);
+                ta.blur(); // a focused form would be opened again
                 await this.openTaskPage(task.id, false);
             } catch (e) { App.showToast(e.message, 'error'); }
         });
         wrap.querySelector('[data-task-comment-cancel]').addEventListener('click', () => {
             // Restore the original formatted body in place.
+            Drafts.clear(draftKey);
             wrap.innerHTML = this.formatCommentBody(original);
         });
     },

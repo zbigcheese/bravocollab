@@ -66,8 +66,10 @@ const BoardViews = {
     // Due-dated sub-entities of cards — checklist items and tasks/sub-tasks —
     // flattened into one normalized shape so the calendar and timeline can
     // render them with a single code path:
-    //   { kind, id, card_id, title, card_title, parent_title, due_date,
-    //     done, card_archived }
+    //   { kind, id, card_id, task_id, title, card_title, parent_title,
+    //     due_date, done, card_archived }
+    // task_id is the page to open: the task itself, or the task whose
+    // checklist the item is on (null for items on the card).
     // Entries on archived cards are kept on purpose: they render dimmed and
     // struck through rather than vanishing silently.
     _allDueEntries() {
@@ -78,6 +80,7 @@ const BoardViews = {
                 kind: 'item',
                 id: parseInt(it.id),
                 card_id: parseInt(it.card_id),
+                task_id: parseInt(it.task_id) || null,
                 title: it.content,
                 card_title: it.card_title,
                 parent_title: null,
@@ -92,6 +95,7 @@ const BoardViews = {
                 kind: 'task',
                 id: parseInt(t.id),
                 card_id: parseInt(t.card_id),
+                task_id: parseInt(t.id),
                 title: t.title,
                 card_title: t.card_title,
                 // Only sub-tasks carry a parent; used for the tooltip chain.
@@ -133,8 +137,7 @@ const BoardViews = {
     _renderCalTask(entry, todayKey, hidden) {
         const stateCls = this._calTaskStateCls(entry, todayKey);
         const hiddenCls = hidden ? ' cal-card-hidden' : '';
-        // Tasks deep-link to their own sub-page; checklist items stop at the card.
-        const taskAttr = entry.kind === 'task' ? ` data-task-id="${entry.id}"` : '';
+        const taskAttr = entry.task_id ? ` data-task-id="${entry.task_id}"` : '';
         const tip = `${this._entryPath(entry)} — ${entry.card_title}`;
         return `
             <div class="cal-task${stateCls}${hiddenCls}" data-card-id="${entry.card_id}"${taskAttr} title="${App.escapeHtml(tip)}">
@@ -487,7 +490,7 @@ const BoardViews = {
                 label: this._entryPath(e),
                 tooltip: `${this._entryPath(e)} — ${e.card_title}`,
                 cardId: e.card_id,
-                taskId: e.kind === 'task' ? e.id : null,
+                taskId: e.task_id,
                 startStr: day,
                 endStr: day,
                 // Muted greys rather than label colors — sub-entries should

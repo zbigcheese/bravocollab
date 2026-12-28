@@ -14,9 +14,9 @@ class Card extends Model
                     (SELECT COUNT(*) FROM comments cm WHERE cm.card_id = c.id) as comment_count,
                     (EXISTS(SELECT 1 FROM card_watchers cw WHERE cw.card_id = c.id AND cw.user_id = :uid)) as is_watching,
                     CONCAT(
-                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id AND ci.is_checked = 1),
+                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id AND ch.task_id IS NULL AND ci.is_checked = 1),
                         '/',
-                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id)
+                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id AND ch.task_id IS NULL)
                     ) as checklist_progress
              FROM cards c
              WHERE c.id = :id",
@@ -119,22 +119,8 @@ class Card extends Model
             unset($cm);
         }
 
-        // Checklists with items (include assignee info)
-        $card['checklists'] = $this->query(
-            'SELECT * FROM checklists WHERE card_id = :card_id ORDER BY position ASC',
-            ['card_id' => $cardId]
-        )->fetchAll();
-
-        foreach ($card['checklists'] as &$checklist) {
-            $checklist['items'] = $this->query(
-                'SELECT ci.*, u.display_name as checked_by_name, ua.display_name as assigned_to_name
-                 FROM checklist_items ci
-                 LEFT JOIN users u ON ci.checked_by = u.id
-                 LEFT JOIN users ua ON ci.assigned_to = ua.id
-                 WHERE ci.checklist_id = :cl_id ORDER BY ci.position ASC',
-                ['cl_id' => $checklist['id']]
-            )->fetchAll();
-        }
+        // Checklists of the card itself; those on tasks come with the task.
+        $card['checklists'] = $this->checklistsWithItems($cardId);
 
         // Card-level attachments only (per-comment attachments are attached above)
         $card['attachments'] = $this->query(
@@ -153,5 +139,32 @@ class Card extends Model
         $card['creator_name'] = $creator ? $creator['display_name'] : 'Unknown';
 
         return $card;
+    }
+
+    /**
+     * Checklists of a card ($taskId null) or of one of its tasks, with items.
+     * Items run chronologically by due date; undated ones follow in the order
+     * they were added.
+     */
+    public function checklistsWithItems(int $cardId, ?int $taskId = null): array
+    {
+        $lists = $this->query(
+            'SELECT * FROM checklists WHERE card_id = :card_id AND task_id <=> :task_id ORDER BY position ASC',
+            ['card_id' => $cardId, 'task_id' => $taskId]
+        )->fetchAll();
+
+        foreach ($lists as &$checklist) {
+            $checklist['items'] = $this->query(
+                'SELECT ci.*, u.display_name as checked_by_name, ua.display_name as assigned_to_name
+                 FROM checklist_items ci
+                 LEFT JOIN users u ON ci.checked_by = u.id
+                 LEFT JOIN users ua ON ci.assigned_to = ua.id
+                 WHERE ci.checklist_id = :cl_id
+                 ORDER BY ci.due_date IS NULL, ci.due_date ASC, ci.position ASC',
+                ['cl_id' => $checklist['id']]
+            )->fetchAll();
+        }
+        unset($checklist);
+        return $lists;
     }
 }

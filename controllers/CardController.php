@@ -199,20 +199,9 @@ class CardController extends Controller
 
         // Notify subscribers on any due_date change (set / changed / cleared)
         // — but not on no-op writes where the value didn't actually change.
-        // The DB stores 'YYYY-MM-DD HH:MM:SS' while the client sends
-        // 'YYYY-MM-DDTHH:MM' (ISO-ish), so compare via DateTime parse to
-        // avoid spurious notifications.
         if (array_key_exists('due_date', $updates)) {
-            $normalize = static function ($v): ?string {
-                if ($v === null || $v === '') return null;
-                try {
-                    return (new DateTime($v))->format('Y-m-d H:i:s');
-                } catch (Throwable $e) {
-                    return is_string($v) ? $v : null;
-                }
-            };
-            $prevNorm = $normalize($prevDueDate);
-            $newNorm  = $normalize($updates['due_date']);
+            $prevNorm = self::normalizeDue($prevDueDate);
+            $newNorm  = self::normalizeDue($updates['due_date']);
             if ($prevNorm !== $newNorm) {
                 $this->notifyCardEvent($cardId, $boardId, NOTIF_DUE_CHANGED, [
                     'old_due' => $prevNorm,
@@ -254,10 +243,21 @@ class CardController extends Controller
             return;
         }
 
+        $before = $this->cardModel->find($cardId);
+
         $this->cardModel->update($cardId, [
             'list_id'  => $targetListId,
             'position' => $position,
         ]);
+
+        // Reordering inside a list isn't history; changing lists is.
+        if ($before && (int) $before['list_id'] !== $targetListId) {
+            $this->logActivity($boardId, $cardId, 'card_moved', [
+                'title'     => $before['title'],
+                'from_list' => $this->listTitle((int) $before['list_id']),
+                'to_list'   => $this->listTitle($targetListId),
+            ]);
+        }
 
         $this->publishSSE($boardId, SSE_CARD_MOVED, [
             'card_id'        => $cardId,
@@ -399,7 +399,8 @@ class CardController extends Controller
         // Checklists + items. Items are reset to unchecked with NULL due_date
         // (per the spec — "fresh start" for the clone) but assigned_to is
         // preserved.
-        $cls = $db->prepare('SELECT id, title, position FROM checklists WHERE card_id = :cid ORDER BY position ASC');
+        // Checklists inside tasks are copied by TaskController::cloneForCard.
+        $cls = $db->prepare('SELECT id, title, position FROM checklists WHERE card_id = :cid AND task_id IS NULL ORDER BY position ASC');
         $cls->execute(['cid' => $cardId]);
         $insCl = $db->prepare(
             'INSERT INTO checklists (card_id, title, position) VALUES (:cid, :title, :pos)'
@@ -540,9 +541,13 @@ class CardController extends Controller
                 'target_list_id' => $targetListId,
                 'position'       => $newPosition,
             ]);
-            $this->logActivity($sourceBoardId, $cardId, 'card_moved', [
-                'title' => $card['title'],
-            ]);
+            if ((int) $card['list_id'] !== $targetListId) {
+                $this->logActivity($sourceBoardId, $cardId, 'card_moved', [
+                    'title'     => $card['title'],
+                    'from_list' => $this->listTitle((int) $card['list_id']),
+                    'to_list'   => $this->listTitle($targetListId),
+                ]);
+            }
         } else {
             // Cross-board: remove from source view, insert into target view.
             $summary = $this->cardModel->getSummary($cardId);

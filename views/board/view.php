@@ -91,6 +91,7 @@ $_canAdmin = Auth::isAdmin() || $_isPersonalOwner;
 </div>
 
 <script src="<?php echo asset_url('public/vendor/sortable.min.js'); ?>"></script>
+<script src="<?php echo asset_url('public/js/drafts.js'); ?>"></script>
 <script src="<?php echo asset_url('public/js/board.js'); ?>"></script>
 <script src="<?php echo asset_url('public/js/card_modal.js'); ?>"></script>
 <script src="<?php echo asset_url('public/js/task_view.js'); ?>"></script>

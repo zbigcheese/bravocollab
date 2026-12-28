@@ -1010,6 +1010,32 @@
     box-sizing: border-box;
 }
 
+/* Narrow list (phone, or very large text): the assignee, date and "Accepted"
+   go on their own line, otherwise they squeeze the text to a few letters.
+   rem here follows the text-size setting. */
+.checklist-items-list,
+.tasks-root-list,
+.task-children-list { container-type: inline-size; }
+
+@container (max-width: 32rem) {
+    .checklist-item { flex-wrap: wrap; row-gap: 4px; }
+    .cl-item-meta {
+        order: 1;
+        flex: 0 0 100%;
+        flex-wrap: wrap;
+        margin-left: 0;
+        padding-left: 24px; /* under the text, past the checkbox */
+        box-sizing: border-box;
+    }
+    .cl-item-meta:empty { display: none; }
+
+    .tasks-root-list .task-row,
+    .task-children-list .task-row { flex-wrap: wrap; }
+    .task-row .task-row-main { flex-basis: 100%; }
+    .task-row .task-row-meta { width: 100%; }
+    .task-row .task-row-chevron { margin-left: auto; }
+}
+
 /* On mobile there's no hover state — keep checklist item controls always
    visible so users can actually delete, edit or assign items by tapping. */
 @media (max-width: 768px) {
@@ -1469,4 +1495,26 @@
     border-top: 1px solid var(--color-border);
     padding-top: 14px;
     display: flex; justify-content: flex-end;
+}
+
+/* ---- Restored drafts (drafts.js) ---- */
+.draft-hint {
+    margin: 4px 0 6px;
+    font-size: 0.8571rem;
+    color: var(--color-text-light);
+}
+.draft-hint.is-warning {
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: #FCF3CF;
+    color: var(--color-text);
+}
+.draft-hint button {
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    color: var(--color-primary);
+    text-decoration: underline;
+    cursor: pointer;
 }

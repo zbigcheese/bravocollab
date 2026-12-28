@@ -98,8 +98,19 @@ const Board = {
         });
         const canvas = document.getElementById('boardCanvas');
         const canvasScrollLeft = canvas ? canvas.scrollLeft : 0;
+        Drafts.captureFocus();
 
         container.innerHTML = this.data.lists.map(list => this.listHtml(list)).join('');
+
+        // Keep a half-typed new card open across re-renders and reloads.
+        container.querySelectorAll('.add-card-form').forEach(form => {
+            const key = `list:${form.dataset.listId}:card`;
+            Drafts.attach(form.querySelector('textarea'), key, { hint: false });
+            if (Drafts.wantOpen(key)) {
+                form.style.display = 'block';
+                container.querySelector(`.add-card-btn[data-list-id="${form.dataset.listId}"]`).style.display = 'none';
+            }
+        });
 
         // Restore scroll positions before sortables reinit so the layout is final.
         container.querySelectorAll('.list-cards').forEach(el => {
@@ -107,6 +118,7 @@ const Board = {
             if (id && scrollState[id] !== undefined) el.scrollTop = scrollState[id];
         });
         if (canvas) canvas.scrollLeft = canvasScrollLeft;
+        Drafts.restoreFocus();
 
         // Reinit sortables
         this.initSortable();
@@ -434,6 +446,7 @@ const Board = {
                 const form = document.querySelector(`.add-card-form[data-list-id="${listId}"]`);
                 form.style.display = 'none';
                 form.querySelector('textarea').value = '';
+                Drafts.clear(`list:${listId}:card`);
                 return;
             }
 
@@ -469,6 +482,7 @@ const Board = {
                 const form = document.querySelector(`.add-card-form[data-list-id="${listId}"]`);
                 form.style.display = 'none';
                 form.querySelector('textarea').value = '';
+                Drafts.clear(`list:${listId}:card`);
             }
         });
 
@@ -707,6 +721,7 @@ const Board = {
                 cardsContainer.innerHTML = list.cards.map(c => this.cardHtml(c)).join('');
                 this.initSortable();
                 textarea.value = '';
+                Drafts.clear(`list:${listId}:card`);
                 // Open the new card so the creator can fill in details right away.
                 CardModal.open(parseInt(res.card.id));
             }

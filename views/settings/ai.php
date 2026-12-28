@@ -60,7 +60,7 @@ $connections = OAuthServer::connectionsFor(Auth::userId());
         <?php endforeach; ?>
 
         <p class="settings-fineprint">
-            Whatever the assistant reads from BravoCollab is sent to Anthropic (Claude) or OpenAI (ChatGPT).
+            Whatever the assistant reads from BravoCollab, including attached files and images, is sent to Anthropic (Claude) or OpenAI (ChatGPT).
             Changes it makes appear under your name. It cannot delete anything.
         </p>
     </div>

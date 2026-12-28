@@ -51,13 +51,15 @@
             case 'description': return 'Description';
             case 'checklist':   return 'Checklist item';
             case 'comment':     return 'Comment';
+            case 'task':        return 'Task';
+            case 'file':        return 'File';
             default:            return kind;
         }
     };
 
     const urlFor = (r) => {
-        let url = `index.php?page=board&id=${r.board_id}&card=${r.card_id}`;
-        return url;
+        const url = `index.php?page=board&id=${r.board_id}&card=${r.card_id}`;
+        return r.task_id ? `${url}&task=${r.task_id}` : url;
     };
 
     const render = (results, q) => {

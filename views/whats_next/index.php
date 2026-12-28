@@ -91,8 +91,8 @@ $showingToday = $anchor->format('Y-m-d') === $todayStr;
                             }
                         ?>
                         <li class="wn-item wn-task">
-                            <a href="index.php?page=board&id=<?php echo (int) $it['board_id']; ?>&card=<?php echo (int) $it['card_id']; ?>">
-                                <span class="wn-item-glyph" aria-hidden="true">&#9745;</span>
+                            <a href="index.php?page=board&id=<?php echo (int) $it['board_id']; ?>&card=<?php echo (int) $it['card_id']; echo !empty($it['task_id']) ? '&task=' . (int) $it['task_id'] : ''; ?>">
+                                <span class="wn-item-glyph" aria-hidden="true"><?php echo ($it['kind'] ?? '') === 'task' ? '&#9635;' : '&#9745;'; ?></span>
                                 <span class="wn-item-title"><?php echo htmlspecialchars($it['content']); ?></span>
                                 <span class="wn-item-meta"><?php echo htmlspecialchars($it['card_title']); ?> &middot; <?php echo htmlspecialchars($it['board_title']); echo $extra; ?></span>
                             </a>

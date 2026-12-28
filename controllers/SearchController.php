@@ -1,7 +1,7 @@
 <?php
 /**
- * SearchController — global search across card titles, descriptions,
- * checklist items, and comments. Results are always scoped to boards the
+ * SearchController — global search across card titles, descriptions, tasks,
+ * checklist items, comments and file names. Results are always scoped to boards the
  * current user has access to (board membership for regular users, all
  * non-personal boards plus their own personal board for site admins, with
  * the strict "personal boards are owner-only" exception).
@@ -9,7 +9,7 @@
  * Two entry points:
  *   - quick(q):  small JSON for the live dropdown — top N matches across all
  *                source kinds, ranked by a simple priority (title > desc >
- *                checklist > comment).
+ *                task / checklist > comment > file name).
  *   - full(q):   complete result list grouped by source kind for the
  *                dedicated search page.
  *
@@ -53,19 +53,20 @@ class SearchController extends Controller
             return;
         }
 
-        $rows = $this->search($q, self::FULL_LIMIT, false);
+        // Archived cards and boards on request only (used by the AI assistants).
+        $rows = $this->search($q, self::FULL_LIMIT, false, !empty($_GET['include_archived']));
         $this->json(['results' => $rows, 'query' => $q, 'total' => count($rows)]);
     }
 
     /**
-     * Run all four sub-queries, merge by card_id keeping the highest-priority
+     * Run the query for each kind of text, merge by card_id keeping the highest-priority
      * match per card (so the dropdown isn't cluttered with duplicates), then
      * trim to $limit. When $dedupePerCard is false the full-page view keeps
      * every match so users can see all hit kinds for the same card.
      *
      * @return array<int,array<string,mixed>>
      */
-    private function search(string $q, int $limit, bool $dedupePerCard): array
+    private function search(string $q, int $limit, bool $dedupePerCard, bool $includeArchived = false): array
     {
         $db = Database::get();
         $userId = Auth::userId();
@@ -90,77 +91,52 @@ class SearchController extends Controller
 
         $like = '%' . $this->escapeLike($q) . '%';
 
-        // 1. Card title
-        $stmt = $db->prepare(
-            "SELECT c.id AS card_id, c.title AS card_title, l.board_id, b.title AS board_title,
-                    c.title AS match_text, 'title' AS kind, 1 AS priority
-             FROM cards c
-             JOIN lists l ON c.list_id = l.id
-             JOIN boards b ON b.id = l.board_id
-             WHERE c.is_archived = 0
-               AND b.is_archived = 0
-               AND c.title LIKE :q
-               AND {$accessClause}
-             LIMIT 200"
-        );
-        $stmt->execute($accessParams + ['q' => $like]);
-        $titleHits = $stmt->fetchAll();
+        $activeOnly = $includeArchived ? '' : 'c.is_archived = 0 AND b.is_archived = 0 AND';
 
-        // 2. Card description
-        $stmt = $db->prepare(
-            "SELECT c.id AS card_id, c.title AS card_title, l.board_id, b.title AS board_title,
-                    c.description AS match_text, 'description' AS kind, 2 AS priority
-             FROM cards c
-             JOIN lists l ON c.list_id = l.id
-             JOIN boards b ON b.id = l.board_id
-             WHERE c.is_archived = 0
-               AND b.is_archived = 0
-               AND c.description IS NOT NULL
-               AND c.description LIKE :q
-               AND {$accessClause}
-             LIMIT 200"
-        );
-        $stmt->execute($accessParams + ['q' => $like]);
-        $descHits = $stmt->fetchAll();
+        // Every source is the same query over visible cards, plus the join
+        // that brings in the text to look through.
+        $find = function (string $kind, int $priority, string $text, string $joins = '', string $fields = '')
+            use ($db, $accessClause, $accessParams, $like, $activeOnly): array {
+            $stmt = $db->prepare(
+                "SELECT c.id AS card_id, c.title AS card_title, l.board_id, b.title AS board_title,
+                        {$text} AS match_text, '{$kind}' AS kind, {$priority} AS priority,
+                        (c.is_archived = 1 OR b.is_archived = 1) AS is_archived {$fields}
+                 FROM cards c
+                 JOIN lists l ON c.list_id = l.id
+                 JOIN boards b ON b.id = l.board_id
+                 {$joins}
+                 WHERE {$activeOnly} {$text} LIKE :q
+                   AND {$accessClause}
+                 LIMIT 200"
+            );
+            $stmt->execute($accessParams + ['q' => $like]);
+            return $stmt->fetchAll();
+        };
 
-        // 3. Checklist items
-        $stmt = $db->prepare(
-            "SELECT c.id AS card_id, c.title AS card_title, l.board_id, b.title AS board_title,
-                    ci.content AS match_text, ci.id AS item_id, 'checklist' AS kind, 3 AS priority
-             FROM checklist_items ci
-             JOIN checklists ch ON ci.checklist_id = ch.id
-             JOIN cards c ON ch.card_id = c.id
-             JOIN lists l ON c.list_id = l.id
-             JOIN boards b ON b.id = l.board_id
-             WHERE c.is_archived = 0
-               AND b.is_archived = 0
-               AND ci.content LIKE :q
-               AND {$accessClause}
-             LIMIT 200"
+        $taskJoin = 'JOIN tasks t ON t.card_id = c.id';
+        $taskFields = ', t.id AS task_id, t.title AS task_title';
+        $all = array_merge(
+            $find('title', 1, 'c.title'),
+            $find('description', 2, 'c.description'),
+            $find('task', 3, 't.title', $taskJoin, $taskFields),
+            $find('task', 3, 't.description', $taskJoin, $taskFields),
+            $find('checklist', 3, 'ci.content',
+                'JOIN checklists ch ON ch.card_id = c.id JOIN checklist_items ci ON ci.checklist_id = ch.id LEFT JOIN tasks t ON t.id = ch.task_id',
+                ', ci.id AS item_id' . $taskFields),
+            $find('comment', 4, 'cm.body',
+                'JOIN comments cm ON cm.card_id = c.id JOIN users u ON u.id = cm.user_id',
+                ', cm.id AS comment_id, u.display_name AS author_name'),
+            // Task comments have ids of their own, hence the separate name.
+            $find('comment', 4, 'tc.body',
+                $taskJoin . ' JOIN task_comments tc ON tc.task_id = t.id JOIN users u ON u.id = tc.user_id',
+                $taskFields . ', tc.id AS task_comment_id, u.display_name AS author_name'),
+            $find('file', 5, 'a.original_name',
+                'JOIN attachments a ON a.card_id = c.id JOIN users u ON u.id = a.user_id',
+                ", CONCAT('card-', a.id) AS file_id, u.display_name AS author_name"),
+            $find('file', 5, 'ta.original_name',
+                $taskJoin . ' JOIN task_attachments ta ON ta.task_id = t.id JOIN users u ON u.id = ta.user_id',
+                $taskFields . ", CONCAT('task-', ta.id) AS file_id, u.display_name AS author_name")
         );
-        $stmt->execute($accessParams + ['q' => $like]);
-        $itemHits = $stmt->fetchAll();
-
-        // 4. Comments
-        $stmt = $db->prepare(
-            "SELECT c.id AS card_id, c.title AS card_title, l.board_id, b.title AS board_title,
-                    cm.body AS match_text, cm.id AS comment_id, u.display_name AS author_name,
-                    'comment' AS kind, 4 AS priority
-             FROM comments cm
-             JOIN cards c ON cm.card_id = c.id
-             JOIN lists l ON c.list_id = l.id
-             JOIN boards b ON b.id = l.board_id
-             JOIN users u ON cm.user_id = u.id
-             WHERE c.is_archived = 0
-               AND b.is_archived = 0
-               AND cm.body LIKE :q
-               AND {$accessClause}
-             LIMIT 200"
-        );
-        $stmt->execute($accessParams + ['q' => $like]);
-        $commentHits = $stmt->fetchAll();
-
-        $all = array_merge($titleHits, $descHits, $itemHits, $commentHits);
 
         // Stable sort: priority ascending (title first), then card_id.
         usort($all, function ($a, $b) {
@@ -189,8 +165,9 @@ class SearchController extends Controller
             $row['snippet'] = $this->buildSnippet((string) $row['match_text'], $q);
             $row['card_id'] = (int) $row['card_id'];
             $row['board_id'] = (int) $row['board_id'];
-            if (isset($row['item_id']))    $row['item_id']    = (int) $row['item_id'];
-            if (isset($row['comment_id'])) $row['comment_id'] = (int) $row['comment_id'];
+            foreach (['item_id', 'task_id', 'comment_id', 'task_comment_id'] as $id) {
+                if (isset($row[$id])) $row[$id] = (int) $row[$id];
+            }
         }
         unset($row);
 
@@ -216,12 +193,12 @@ class SearchController extends Controller
     {
         $text = (string) $text;
         if ($text === '') return '';
-        $pos = stripos($text, $q);
+        $pos = mb_stripos($text, $q);
         if ($pos === false) {
             return mb_substr($text, 0, self::SNIPPET_PAD * 2);
         }
         $start = max(0, $pos - self::SNIPPET_PAD);
-        $len   = self::SNIPPET_PAD * 2 + strlen($q);
+        $len   = self::SNIPPET_PAD * 2 + mb_strlen($q);
         $slice = mb_substr($text, $start, $len);
         if ($start > 0)  $slice = '…' . $slice;
         $rawEnd = $start + $len;

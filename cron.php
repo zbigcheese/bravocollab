@@ -8,9 +8,12 @@
 //   1. Clean up old SSE events (older than 10 minutes)
 //   2. Clean up expired invitations
 //   3. Clean up old login attempts
-//   4. Send due-date reminders (due within 24 hours)
-//   5. Send notification-digest emails for unread notifications > 1 hour old
-//   6. Log this run and prune runs older than 10 days
+//   4. Send due-date reminders for cards and tasks (due within 24 hours)
+//   5. Email new comments (unread for 5+ minutes), then a digest of the other
+//      notifications that stayed unread for an hour
+//   6. Daily "What's next" recap at 8:00 Belgrade time
+//   7. Google Calendar sync
+//   Finally: log this run and prune runs older than 10 days
 
 // Only allow CLI execution
 if (php_sapi_name() !== 'cli') {
@@ -30,6 +33,11 @@ require_once __DIR__ . '/core/UserPreferences.php';
 require_once __DIR__ . '/core/WebPush.php';
 UserPreferences::ensureSchema();
 WebPush::ensureSchema();
+
+// Cron can fire before anyone hits an authenticated page after a pull, and the
+// queries below already use the newest task / checklist columns.
+require_once __DIR__ . '/core/SchemaUpgrades.php';
+SchemaUpgrades::ensureAll();
 
 // Self-heal: widen checklist_items.due_date from DATE to DATETIME so items
 // can carry an optional time. Idempotent — modifying to the same type is a
@@ -111,6 +119,7 @@ $stmt = $db->query(
            SELECT JSON_UNQUOTE(JSON_EXTRACT(data, '$.card_id'))
            FROM notifications
            WHERE type = 'due_soon'
+             AND JSON_EXTRACT(data, '$.task_id') IS NULL
              AND created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR)
        )"
 );
@@ -152,18 +161,125 @@ foreach ($dueSoonCards as $card) {
         $count++;
     }
 }
+
+// 4b. The same for tasks and sub-tasks: their assignees, or the owner when the
+//     card is on a personal board.
+$dueSoonTasks = $db->query(
+    "SELECT t.id, t.title, t.due_date, t.card_id, c.title AS card_title, l.board_id, r.user_id
+     FROM tasks t
+     JOIN cards c ON c.id = t.card_id
+     JOIN lists l ON l.id = c.list_id
+     JOIN boards b ON b.id = l.board_id
+     JOIN (
+         SELECT task_id, user_id FROM task_assignments
+         UNION
+         SELECT t2.id, b2.created_by FROM tasks t2
+         JOIN cards c2 ON c2.id = t2.card_id
+         JOIN lists l2 ON l2.id = c2.list_id
+         JOIN boards b2 ON b2.id = l2.board_id AND b2.is_personal = 1
+     ) r ON r.task_id = t.id
+     WHERE t.is_complete = 0
+       AND c.is_archived = 0
+       AND b.is_archived = 0
+       AND t.due_date BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 24 HOUR)
+       AND NOT EXISTS (
+           SELECT 1 FROM notifications n
+           WHERE n.user_id = r.user_id
+             AND n.type = 'due_soon'
+             AND JSON_UNQUOTE(JSON_EXTRACT(n.data, '$.task_id')) = t.id
+             AND n.created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR)
+       )"
+)->fetchAll();
+foreach ($dueSoonTasks as $t) {
+    $notifStmt->execute([
+        'uid'  => $t['user_id'],
+        'type' => NOTIF_DUE_SOON,
+        'data' => json_encode([
+            'board_id'   => $t['board_id'],
+            'card_id'    => $t['card_id'],
+            'card_title' => $t['card_title'],
+            'task_id'    => $t['id'],
+            'task_title' => $t['title'],
+            'due_date'   => $t['due_date'],
+        ]),
+    ]);
+    $count++;
+}
 echo "Sent {$count} due-date reminder notifications.\n";
 
-// 5. Email digest for users whose oldest unread, not-yet-emailed notification is >= 1 hour old.
+// 5a. Comments go out on their own, with the full text (one email per card or
+//     task). The 5-minute wait lets someone who is in the app read them there
+//     first and groups quick exchanges. After a day of failed sending they fall
+//     through to the digest below.
+$commentTypes = "'comment_added','comment_mention','comment_reply'";
+$pending = $db->query(
+    "SELECT n.id, n.user_id, n.type, n.data, n.created_at, u.email, u.display_name
+     FROM notifications n
+     JOIN users u ON u.id = n.user_id AND u.is_active = 1
+     LEFT JOIN user_preferences up ON up.user_id = n.user_id
+     WHERE n.is_read = 0 AND n.emailed_at IS NULL
+       AND n.type IN ({$commentTypes})
+       AND COALESCE(up.email_notifications, 1) = 1
+       AND n.created_at <= DATE_SUB(NOW(), INTERVAL 5 MINUTE)
+       AND n.created_at >  DATE_SUB(NOW(), INTERVAL 24 HOUR)
+     ORDER BY n.id ASC"
+)->fetchAll();
+
+$groups = [];
+foreach ($pending as $n) {
+    $n['data'] = json_decode((string) $n['data'], true) ?: [];
+    $groups[$n['user_id'] . ':' . ($n['data']['card_id'] ?? 0) . ':' . ($n['data']['task_id'] ?? 0)][] = $n;
+}
+
+// Current text and files of a comment, or null when it was deleted meanwhile.
+$loadComment = function (array $data) use ($db): ?array {
+    $onTask = !empty($data['task_comment_id']);
+    $id = (int) ($data['task_comment_id'] ?? $data['comment_id'] ?? 0);
+    if (!$id) return ['body' => (string) ($data['body'] ?? ''), 'files' => []]; // notified by an older version
+    $c = $db->prepare($onTask ? 'SELECT body FROM task_comments WHERE id = :id' : 'SELECT body FROM comments WHERE id = :id');
+    $c->execute(['id' => $id]);
+    $body = $c->fetchColumn();
+    if ($body === false) return null;
+    $f = $db->prepare($onTask
+        ? 'SELECT original_name FROM task_attachments WHERE task_comment_id = :id ORDER BY id'
+        : 'SELECT original_name FROM attachments WHERE comment_id = :id ORDER BY id');
+    $f->execute(['id' => $id]);
+    return ['body' => (string) $body, 'files' => $f->fetchAll(PDO::FETCH_COLUMN)];
+};
+
+$commentMails = 0;
+foreach ($groups as $group) {
+    $comments = [];
+    foreach ($group as $n) {
+        $c = $loadComment($n['data']);
+        if ($c === null) continue;
+        $comments[] = $c + ['type' => $n['type'], 'author' => $n['data']['actor_name'] ?? 'Someone', 'at' => $n['created_at']];
+    }
+    $last = end($group);
+    if ($comments && !Mailer::sendCommentEmail($last['email'], $last['display_name'], $last['data'] + ['card_title' => 'a card'], $comments)) {
+        continue;
+    }
+    $ids = array_column($group, 'id');
+    $ph  = implode(',', array_fill(0, count($ids), '?'));
+    $db->prepare("UPDATE notifications SET emailed_at = NOW() WHERE id IN ($ph)")->execute($ids);
+    if ($comments) $commentMails++;
+}
+echo "Sent {$commentMails} comment emails.\n";
+
+// Left out of the digest: the morning recap (it is an email of its own) and
+// comments that 5a is still responsible for.
+$digestable = "type <> 'whats_next'
+       AND NOT (type IN ({$commentTypes}) AND created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR))";
+
+// 5b. Email digest for users whose oldest unread, not-yet-emailed notification is >= 1 hour old.
 //    When a user qualifies, we send ALL currently-unread, not-yet-emailed notifications in one email.
 //    Users who turned off email_notifications in their preferences are excluded — their
 //    notifications still pile up in-app, just not in email form.
 $digestUsers = $db->query(
     "SELECT n.user_id
-     FROM notifications n
+     FROM (SELECT * FROM notifications WHERE is_read = 0 AND emailed_at IS NULL AND {$digestable}) n
      LEFT JOIN user_preferences up ON up.user_id = n.user_id
-     WHERE n.is_read = 0 AND n.emailed_at IS NULL
-       AND COALESCE(up.email_notifications, 1) = 1
+     WHERE COALESCE(up.email_notifications, 1) = 1
      GROUP BY n.user_id
      HAVING MIN(n.created_at) <= DATE_SUB(NOW(), INTERVAL 1 HOUR)"
 )->fetchAll(PDO::FETCH_COLUMN);
@@ -176,10 +292,10 @@ foreach ($digestUsers as $uid) {
     if (!$user) continue;
 
     $notifStmt = $db->prepare(
-        'SELECT id, type, data, created_at
+        "SELECT id, type, data, created_at
          FROM notifications
-         WHERE user_id = :uid AND is_read = 0 AND emailed_at IS NULL
-         ORDER BY created_at ASC'
+         WHERE user_id = :uid AND is_read = 0 AND emailed_at IS NULL AND {$digestable}
+         ORDER BY created_at ASC"
     );
     $notifStmt->execute(['uid' => $uid]);
     $notifs = $notifStmt->fetchAll();
@@ -265,10 +381,11 @@ if ($cetHour === 8) {
         }
         if (!$hasReason) continue;
 
-        if (Mailer::sendWhatsNext($user['email'], $user['display_name'], $sections)) {
-            $markSent->execute(['uid' => $uid, 'sd' => $cetDate]);
-            $wnSent++;
-        }
+        // A failed send is retried on the next run (until 9:00); the in-app
+        // notification waits for it too, so it is never added twice.
+        if (!Mailer::sendWhatsNext($user['email'], $user['display_name'], $sections)) continue;
+        $markSent->execute(['uid' => $uid, 'sd' => $cetDate]);
+        $wnSent++;
 
         // Push the same recap as a notification — service worker will pull
         // the latest unread notification but we drop a special whats_next
@@ -299,11 +416,7 @@ echo "Sent {$wnSent} 'what's next' digest emails.\n";
 //    with due dates to each connected user's dedicated BravoCollab calendar.
 //    Cron-driven so we never block a user-facing action on a Google API call.
 //    Failures per-user are isolated; we log and move on.
-//    ensureAll() runs here too: the desired-state query reads the tasks tables,
-//    and cron can fire before anyone has hit an authenticated page after a pull.
-require_once __DIR__ . '/core/SchemaUpgrades.php';
 require_once __DIR__ . '/core/GoogleCalendar.php';
-SchemaUpgrades::ensureAll();
 GoogleCalendar::ensureSchema();
 $gcalAccounts = $db->query('SELECT user_id FROM google_calendar_accounts')->fetchAll(PDO::FETCH_COLUMN);
 $gcalSummary = ['users' => 0, 'created' => 0, 'updated' => 0, 'deleted' => 0, 'failed' => 0, 'entity_failed' => 0];

@@ -374,6 +374,81 @@ class Controller
         }
     }
 
+    /**
+     * notifyCardEvent for something that happened on a task: the card's
+     * subscribers plus everyone assigned to the task, each notified once. The
+     * payload carries task_id so the notification opens that task directly.
+     */
+    protected function notifyTaskEvent(array $task, int $boardId, string $type, array $extraData = []): void
+    {
+        $cardId = (int) $task['card_id'];
+        $payload = array_merge($this->taskNotifPayload($task, $boardId), $extraData);
+        $ids = array_unique(array_merge($this->taskAssigneeIds((int) $task['id']), $this->cardSubscriberIds($cardId)));
+        foreach ($ids as $uid) {
+            $this->createNotification($uid, $type, $payload);
+        }
+    }
+
+    /** Common notification fields for an event on a task. */
+    protected function taskNotifPayload(array $task, int $boardId): array
+    {
+        $stmt = Database::get()->prepare('SELECT title FROM cards WHERE id = :id');
+        $stmt->execute(['id' => $task['card_id']]);
+        return [
+            'board_id'   => $boardId,
+            'card_id'    => (int) $task['card_id'],
+            'card_title' => $stmt->fetchColumn() ?: '',
+            'task_id'    => (int) $task['id'],
+            'task_title' => $task['title'],
+            'actor_name' => Auth::userName(),
+        ];
+    }
+
+    /** @return int[] */
+    protected function taskAssigneeIds(int $taskId): array
+    {
+        $stmt = Database::get()->prepare('SELECT user_id FROM task_assignments WHERE task_id = :tid');
+        $stmt->execute(['tid' => $taskId]);
+        return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /**
+     * Due date of a task or checklist item was written: tell the people
+     * concerned, but only if the value really changed. Setting the first date
+     * is part of setting the work up, so only the assignees hear about it;
+     * moving or removing an existing date also goes to the card's subscribers.
+     *
+     * @param int[] $assigneeIds
+     */
+    protected function notifyDueChange(?string $old, ?string $new, array $payload, array $assigneeIds): void
+    {
+        $old = self::normalizeDue($old);
+        $new = self::normalizeDue($new);
+        if ($old === $new) return;
+
+        $ids = $assigneeIds;
+        if ($old !== null) {
+            $ids = array_merge($ids, $this->cardSubscriberIds((int) $payload['card_id']));
+        }
+        foreach (array_unique($ids) as $uid) {
+            $this->createNotification((int) $uid, NOTIF_DUE_CHANGED, $payload + ['old_due' => $old, 'new_due' => $new]);
+        }
+    }
+
+    /**
+     * 'YYYY-MM-DD HH:MM:SS' or null. The DB stores that form while clients send
+     * 'YYYY-MM-DDTHH:MM' or a bare date, so compare values only through this.
+     */
+    protected static function normalizeDue($value): ?string
+    {
+        if ($value === null || $value === '') return null;
+        try {
+            return (new DateTime($value))->format('Y-m-d H:i:s');
+        } catch (Throwable $e) {
+            return is_string($value) ? $value : null;
+        }
+    }
+
     protected function getBoardIdForCard(int $cardId): ?int
     {
         $db = Database::get();
@@ -392,6 +467,13 @@ class Controller
         $stmt->execute(['id' => $listId]);
         $row = $stmt->fetch();
         return $row ? (int) $row['board_id'] : null;
+    }
+
+    protected function listTitle(int $listId): string
+    {
+        $stmt = Database::get()->prepare('SELECT `title` FROM `lists` WHERE `id` = :id');
+        $stmt->execute(['id' => $listId]);
+        return (string) $stmt->fetchColumn();
     }
 
     /**

@@ -29,6 +29,9 @@ class SchemaUpgrades
         try { self::ensureTaskCommentAttachments(); } catch (Throwable $e) {
             error_log('ensureTaskCommentAttachments failed: ' . $e->getMessage());
         }
+        try { self::ensureTaskChecklists(); } catch (Throwable $e) {
+            error_log('ensureTaskChecklists failed: ' . $e->getMessage());
+        }
         try { self::ensureTextScalePreference(); } catch (Throwable $e) {
             error_log('ensureTextScalePreference failed: ' . $e->getMessage());
         }
@@ -174,6 +177,35 @@ class SchemaUpgrades
             } catch (Throwable $e) {
                 error_log('Adding FK fk_task_attachments_task_comment skipped: ' . $e->getMessage());
             }
+        }
+    }
+
+    /**
+     * `checklists.task_id`: NULL = checklist on the card itself, otherwise it
+     * belongs to that task / sub-task. `card_id` is always filled in, so board
+     * access, calendars, recap and search keep resolving through the card.
+     * TaskController::delete() also removes the rows itself, so the FK is only
+     * a safety net and may be skipped on hosts that refuse it.
+     */
+    public static function ensureTaskChecklists(): void
+    {
+        $db = Database::get();
+        $col = $db->query("SHOW COLUMNS FROM `checklists` LIKE 'task_id'")->fetch();
+        if ($col) return;
+
+        $db->exec(
+            "ALTER TABLE `checklists`
+             ADD COLUMN `task_id` INT UNSIGNED DEFAULT NULL AFTER `card_id`,
+             ADD INDEX `idx_checklist_task` (`task_id`)"
+        );
+        try {
+            $db->exec(
+                "ALTER TABLE `checklists`
+                 ADD CONSTRAINT `fk_checklists_task`
+                     FOREIGN KEY (`task_id`) REFERENCES `tasks`(`id`) ON DELETE CASCADE"
+            );
+        } catch (Throwable $e) {
+            error_log('Adding FK fk_checklists_task skipped: ' . $e->getMessage());
         }
     }
 

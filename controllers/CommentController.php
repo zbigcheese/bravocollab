@@ -144,6 +144,7 @@ class CommentController extends Controller
             'card_id'    => $cardId,
             'card_title' => $cardTitle,
             'actor_name' => Auth::userName(),
+            'comment_id' => $commentId,
             'body'       => $bodyForNotif,
         ];
 

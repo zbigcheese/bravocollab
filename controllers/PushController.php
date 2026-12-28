@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../core/WebPush.php';
+require_once __DIR__ . '/../core/Mailer.php';
 
 class PushController extends Controller
 {
@@ -128,14 +129,13 @@ class PushController extends Controller
         $data = is_string($n['data']) ? json_decode($n['data'], true) : ($n['data'] ?? []);
         $data = is_array($data) ? $data : [];
 
-        $title = self::titleForType($n['type'], $data);
+        $title = Mailer::notificationTitle($n['type'], $data);
         $body  = self::bodyForType($n['type'], $data);
         if ($n['type'] === 'whats_next') {
             $url = $baseUrl . '/index.php?page=whats_next';
             if (!empty($data['date'])) $url .= '&date=' . urlencode($data['date']);
         } else {
-            $url = $baseUrl . '/index.php?page=board&id=' . (int) ($data['board_id'] ?? 0);
-            if (!empty($data['card_id'])) $url .= '&card=' . (int) $data['card_id'];
+            $url = Mailer::notificationUrl($baseUrl, $data);
         }
 
         $this->json([
@@ -144,26 +144,6 @@ class PushController extends Controller
             'url'   => $url,
             'tag'   => 'bc-notif-' . (int) $n['id'],
         ]);
-    }
-
-    private static function titleForType(string $type, array $data): string
-    {
-        $actor = $data['actor_name'] ?? 'Someone';
-        $card  = $data['card_title'] ?? 'a card';
-        $board = $data['board_title'] ?? 'a board';
-        switch ($type) {
-            case 'card_assigned':   return "{$actor} assigned you to {$card}";
-            case 'card_unassigned': return "{$actor} removed you from {$card}";
-            case 'comment_added':   return "{$actor} commented on {$card}";
-            case 'comment_mention': return "{$actor} mentioned you in {$card}";
-            case 'comment_reply':   return "{$actor} replied to your comment";
-            case 'due_soon':        return "Due soon: {$card}";
-            case 'due_overdue':     return "Overdue: {$card}";
-            case 'board_invited':   return "{$actor} added you to {$board}";
-            case 'video_ready':     return "{$actor} added a video to {$card}";
-            case 'whats_next':      return "What's next today";
-            default:                return 'BravoCollab';
-        }
     }
 
     private static function bodyForType(string $type, array $data): string
@@ -177,6 +157,6 @@ class PushController extends Controller
             $b = (string) $data['body'];
             return mb_strlen($b) > 140 ? mb_substr($b, 0, 140) . '…' : $b;
         }
-        return $data['card_title'] ?? '';
+        return $data['item_content'] ?? $data['task_title'] ?? $data['card_title'] ?? '';
     }
 }

@@ -1,5 +1,10 @@
 <?php
 
+/**
+ * Checklists sit either on a card (task_id NULL) or on one of its tasks /
+ * sub-tasks (task_id set). card_id is always filled in, so access checks and
+ * card-level lookups work the same for both.
+ */
 class ChecklistController extends Controller
 {
     public function create(): void
@@ -10,7 +15,20 @@ class ChecklistController extends Controller
 
         $data = $this->getJSON();
         $cardId = (int) ($data['card_id'] ?? 0);
-        $title = trim($data['title'] ?? 'Checklist');
+        $taskId = (int) ($data['task_id'] ?? 0) ?: null;
+        $title = trim((string) ($data['title'] ?? '')) ?: 'Checklist';
+
+        // On a task: the task decides which card this belongs to.
+        if ($taskId !== null) {
+            $stmt = Database::get()->prepare('SELECT card_id FROM tasks WHERE id = :id');
+            $stmt->execute(['id' => $taskId]);
+            $taskCardId = (int) $stmt->fetchColumn();
+            if (!$taskCardId || ($cardId && $cardId !== $taskCardId)) {
+                $this->json(['error' => 'Task not found on this card'], 404);
+                return;
+            }
+            $cardId = $taskCardId;
+        }
 
         $boardId = $this->getBoardIdForCard($cardId);
         if (!$boardId) {
@@ -22,15 +40,15 @@ class ChecklistController extends Controller
         $db = Database::get();
 
         // Get next position
-        $stmt = $db->prepare('SELECT COALESCE(MAX(position), 0) + 1 FROM checklists WHERE card_id = :cid');
-        $stmt->execute(['cid' => $cardId]);
+        $stmt = $db->prepare('SELECT COALESCE(MAX(position), 0) + 1 FROM checklists WHERE card_id = :cid AND task_id <=> :tid');
+        $stmt->execute(['cid' => $cardId, 'tid' => $taskId]);
         $position = (int) $stmt->fetchColumn();
 
-        $db->prepare('INSERT INTO checklists (card_id, title, position) VALUES (:cid, :title, :pos)')
-           ->execute(['cid' => $cardId, 'title' => $title, 'pos' => $position]);
+        $db->prepare('INSERT INTO checklists (card_id, task_id, title, position) VALUES (:cid, :tid, :title, :pos)')
+           ->execute(['cid' => $cardId, 'tid' => $taskId, 'title' => $title, 'pos' => $position]);
         $checklistId = (int) $db->lastInsertId();
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => $cardId]);
+        $this->publishChange($boardId, ['card_id' => $cardId, 'task_id' => $taskId]);
 
         $this->json(['success' => true, 'checklist_id' => $checklistId]);
     }
@@ -51,7 +69,7 @@ class ChecklistController extends Controller
         }
 
         $db = Database::get();
-        $stmt = $db->prepare('SELECT card_id FROM checklists WHERE id = :id');
+        $stmt = $db->prepare('SELECT card_id, task_id FROM checklists WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $checklist = $stmt->fetch();
         if (!$checklist) {
@@ -65,7 +83,7 @@ class ChecklistController extends Controller
         $db->prepare('UPDATE checklists SET title = :title WHERE id = :id')
            ->execute(['title' => $title, 'id' => $id]);
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => (int) $checklist['card_id']]);
+        $this->publishChange($boardId, $checklist);
 
         $this->json(['success' => true]);
     }
@@ -80,7 +98,7 @@ class ChecklistController extends Controller
         $id = (int) ($data['id'] ?? 0);
 
         $db = Database::get();
-        $stmt = $db->prepare('SELECT card_id FROM checklists WHERE id = :id');
+        $stmt = $db->prepare('SELECT card_id, task_id FROM checklists WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $checklist = $stmt->fetch();
         if (!$checklist) {
@@ -93,7 +111,7 @@ class ChecklistController extends Controller
 
         $db->prepare('DELETE FROM checklists WHERE id = :id')->execute(['id' => $id]);
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => $checklist['card_id']]);
+        $this->publishChange($boardId, $checklist);
 
         $this->json(['success' => true]);
     }
@@ -114,7 +132,7 @@ class ChecklistController extends Controller
         }
 
         $db = Database::get();
-        $stmt = $db->prepare('SELECT card_id FROM checklists WHERE id = :id');
+        $stmt = $db->prepare('SELECT card_id, task_id FROM checklists WHERE id = :id');
         $stmt->execute(['id' => $checklistId]);
         $checklist = $stmt->fetch();
         if (!$checklist) {
@@ -133,7 +151,7 @@ class ChecklistController extends Controller
            ->execute(['clid' => $checklistId, 'content' => $content, 'pos' => $position]);
         $itemId = (int) $db->lastInsertId();
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => $checklist['card_id']]);
+        $this->publishChange($boardId, $checklist);
 
         $this->json(['success' => true, 'item_id' => $itemId]);
         $this->pushGoogleSync('item', $itemId);
@@ -151,7 +169,7 @@ class ChecklistController extends Controller
 
         $db = Database::get();
         $stmt = $db->prepare(
-            'SELECT ci.*, cl.card_id FROM checklist_items ci JOIN checklists cl ON ci.checklist_id = cl.id WHERE ci.id = :id'
+            'SELECT ci.*, cl.card_id, cl.task_id FROM checklist_items ci JOIN checklists cl ON ci.checklist_id = cl.id WHERE ci.id = :id'
         );
         $stmt->execute(['id' => $itemId]);
         $item = $stmt->fetch();
@@ -176,15 +194,16 @@ class ChecklistController extends Controller
         // Notify subscribers only on the unchecked → checked transition
         // (un-checking is silent — it's usually a correction, not an event).
         if ($isChecked && !$wasChecked) {
-            $this->notifyCardEvent(
-                (int) $item['card_id'],
-                $boardId,
-                NOTIF_ITEM_COMPLETED,
-                ['item_content' => $item['content'] ?? '']
-            );
+            $extra = ['item_content' => $item['content'] ?? ''];
+            $task  = $this->taskOf($item);
+            if ($task) {
+                $this->notifyTaskEvent($task, $boardId, NOTIF_ITEM_COMPLETED, $extra);
+            } else {
+                $this->notifyCardEvent((int) $item['card_id'], $boardId, NOTIF_ITEM_COMPLETED, $extra);
+            }
         }
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => $item['card_id']]);
+        $this->publishChange($boardId, $item);
 
         $this->json(['success' => true]);
         $this->pushGoogleSync('item', $itemId);
@@ -201,7 +220,7 @@ class ChecklistController extends Controller
 
         $db = Database::get();
         $stmt = $db->prepare(
-            'SELECT cl.card_id FROM checklist_items ci JOIN checklists cl ON ci.checklist_id = cl.id WHERE ci.id = :id'
+            'SELECT cl.card_id, cl.task_id FROM checklist_items ci JOIN checklists cl ON ci.checklist_id = cl.id WHERE ci.id = :id'
         );
         $stmt->execute(['id' => $itemId]);
         $item = $stmt->fetch();
@@ -215,7 +234,7 @@ class ChecklistController extends Controller
 
         $db->prepare('DELETE FROM checklist_items WHERE id = :id')->execute(['id' => $itemId]);
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => $item['card_id']]);
+        $this->publishChange($boardId, $item);
 
         $this->json(['success' => true]);
         // syncItemForAll runs against existing event mappings so it still
@@ -245,7 +264,7 @@ class ChecklistController extends Controller
 
         $db = Database::get();
         $stmt = $db->prepare(
-            'SELECT ci.*, cl.card_id FROM checklist_items ci
+            'SELECT ci.*, cl.card_id, cl.task_id FROM checklist_items ci
              JOIN checklists cl ON ci.checklist_id = cl.id
              WHERE ci.id = :id'
         );
@@ -276,21 +295,14 @@ class ChecklistController extends Controller
 
         // Notify card coordinator (single recipient) so they know the
         // assignee has explicitly taken on the item.
-        $coordStmt = $db->prepare('SELECT coordinator_id, title FROM cards WHERE id = :id');
+        $coordStmt = $db->prepare('SELECT coordinator_id FROM cards WHERE id = :id');
         $coordStmt->execute(['id' => $item['card_id']]);
-        $cardRow = $coordStmt->fetch();
-        $coordinatorId = (int) ($cardRow['coordinator_id'] ?? 0);
+        $coordinatorId = (int) $coordStmt->fetchColumn();
         if ($coordinatorId > 0) {
-            $this->createNotification($coordinatorId, NOTIF_CHECKLIST_ACCEPTED, [
-                'board_id'     => $boardId,
-                'card_id'      => (int) $item['card_id'],
-                'card_title'   => $cardRow['title'] ?? '',
-                'item_content' => $item['content'] ?? '',
-                'actor_name'   => Auth::userName(),
-            ]);
+            $this->createNotification($coordinatorId, NOTIF_CHECKLIST_ACCEPTED, $this->itemPayload($item, $boardId));
         }
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => (int) $item['card_id']]);
+        $this->publishChange($boardId, $item);
 
         $this->json(['success' => true, 'accepted_at' => $now]);
     }
@@ -306,7 +318,7 @@ class ChecklistController extends Controller
 
         $db = Database::get();
         $stmt = $db->prepare(
-            'SELECT ci.*, cl.card_id FROM checklist_items ci JOIN checklists cl ON ci.checklist_id = cl.id WHERE ci.id = :id'
+            'SELECT ci.*, cl.card_id, cl.task_id FROM checklist_items ci JOIN checklists cl ON ci.checklist_id = cl.id WHERE ci.id = :id'
         );
         $stmt->execute(['id' => $itemId]);
         $item = $stmt->fetch();
@@ -323,19 +335,6 @@ class ChecklistController extends Controller
         if (array_key_exists('assigned_to', $data)) {
             $updates[] = '`assigned_to` = :assigned_to';
             $params['assigned_to'] = $data['assigned_to'] ? (int) $data['assigned_to'] : null;
-
-            // Notify assigned user
-            if ($data['assigned_to'] && (int) $data['assigned_to'] !== Auth::userId()) {
-                $card = $db->prepare('SELECT title FROM cards WHERE id = :id');
-                $card->execute(['id' => $item['card_id']]);
-                $cardTitle = ($card->fetch())['title'] ?? '';
-                $this->createNotification((int) $data['assigned_to'], NOTIF_CARD_ASSIGNED, [
-                    'board_id'   => $boardId,
-                    'card_id'    => $item['card_id'],
-                    'card_title' => $cardTitle . ' (' . $item['content'] . ')',
-                    'actor_name' => Auth::userName(),
-                ]);
-            }
         }
         if (array_key_exists('due_date', $data)) {
             $updates[] = '`due_date` = :due_date';
@@ -354,9 +353,65 @@ class ChecklistController extends Controller
                ->execute($params);
         }
 
-        $this->publishSSE($boardId, SSE_CHECKLIST_CHANGED, ['card_id' => $item['card_id']]);
+        // The editor always sends assignee and date together, so compare with
+        // the old row and notify only about what really changed.
+        $payload = $this->itemPayload(['content' => $params['content'] ?? $item['content']] + $item, $boardId);
+        $oldAssignee = (int) $item['assigned_to'];
+        $newAssignee = array_key_exists('assigned_to', $params) ? (int) $params['assigned_to'] : $oldAssignee;
+        if ($newAssignee && $newAssignee !== $oldAssignee) {
+            $this->createNotification($newAssignee, NOTIF_CARD_ASSIGNED, [
+                'card_title' => $payload['card_title'] . ' (' . $payload['item_content'] . ')',
+            ] + $payload);
+        }
+        if (array_key_exists('due_date', $params)) {
+            // Someone assigned in this same save already gets the line above.
+            $assignees = ($newAssignee && $newAssignee === $oldAssignee) ? [$newAssignee] : [];
+            $this->notifyDueChange($item['due_date'], $params['due_date'], $payload, $assignees);
+        }
+
+        $this->publishChange($boardId, $item);
 
         $this->json(['success' => true]);
         $this->pushGoogleSync('item', $itemId);
+    }
+
+    // ---- Internal helpers ----
+
+    /** The task a checklist (or item) row belongs to, or null for a card checklist. */
+    private function taskOf(array $row): ?array
+    {
+        if (empty($row['task_id'])) return null;
+        $stmt = Database::get()->prepare('SELECT * FROM tasks WHERE id = :id');
+        $stmt->execute(['id' => $row['task_id']]);
+        return $stmt->fetch() ?: null;
+    }
+
+    /** Notification fields for an event on a checklist item. */
+    private function itemPayload(array $item, int $boardId): array
+    {
+        $task = $this->taskOf($item);
+        if ($task) {
+            $payload = $this->taskNotifPayload($task, $boardId);
+        } else {
+            $stmt = Database::get()->prepare('SELECT title FROM cards WHERE id = :id');
+            $stmt->execute(['id' => $item['card_id']]);
+            $payload = [
+                'board_id'   => $boardId,
+                'card_id'    => (int) $item['card_id'],
+                'card_title' => $stmt->fetchColumn() ?: '',
+                'actor_name' => Auth::userName(),
+            ];
+        }
+        return $payload + ['item_content' => $item['content'] ?? ''];
+    }
+
+    /** Refresh other viewers: the task page for task checklists, else the card. */
+    private function publishChange(int $boardId, array $row): void
+    {
+        $this->publishSSE(
+            $boardId,
+            empty($row['task_id']) ? SSE_CHECKLIST_CHANGED : SSE_TASK_CHANGED,
+            ['card_id' => (int) $row['card_id']]
+        );
     }
 }

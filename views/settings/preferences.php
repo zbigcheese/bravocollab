@@ -73,9 +73,11 @@ $prefs = UserPreferences::get(Auth::userId());
             <div class="pref-row-text">
                 <div class="pref-row-title">Email notifications</div>
                 <div class="pref-row-help">
-                    The digest email that batches up your unread notifications
-                    after they've been waiting an hour. Turn off to receive
-                    notifications only inside BravoCollab.
+                    New comments arrive by email with their full text, within
+                    about 20 minutes, if you haven't read them in the app by
+                    then. Other unread notifications are batched into one email
+                    after an hour. Turn off to receive notifications only
+                    inside BravoCollab.
                 </div>
             </div>
             <label class="pref-switch">

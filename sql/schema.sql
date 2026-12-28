@@ -235,38 +235,6 @@ CREATE TABLE IF NOT EXISTS `attachments` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================
--- CHECKLISTS
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS `checklists` (
-    `id`         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    `card_id`    INT UNSIGNED NOT NULL,
-    `title`      VARCHAR(255) NOT NULL DEFAULT 'Checklist',
-    `position`   INT UNSIGNED NOT NULL DEFAULT 0,
-    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (`card_id`) REFERENCES `cards`(`id`) ON DELETE CASCADE,
-    INDEX `idx_card` (`card_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `checklist_items` (
-    `id`           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    `checklist_id` INT UNSIGNED NOT NULL,
-    `content`      VARCHAR(500) NOT NULL,
-    `is_checked`   TINYINT(1) NOT NULL DEFAULT 0,
-    `position`     INT UNSIGNED NOT NULL DEFAULT 0,
-    `assigned_to`  INT UNSIGNED DEFAULT NULL,
-    `due_date`     DATETIME DEFAULT NULL,
-    `checked_by`   INT UNSIGNED DEFAULT NULL,
-    `checked_at`   DATETIME DEFAULT NULL,
-    `accepted_at`  DATETIME DEFAULT NULL,
-    `created_at`   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (`checklist_id`) REFERENCES `checklists`(`id`) ON DELETE CASCADE,
-    FOREIGN KEY (`assigned_to`) REFERENCES `users`(`id`) ON DELETE SET NULL,
-    FOREIGN KEY (`checked_by`) REFERENCES `users`(`id`) ON DELETE SET NULL,
-    INDEX `idx_checklist` (`checklist_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ============================================================
 -- TASKS (card sub-work with hierarchy + own comment thread)
 -- ============================================================
 -- Tasks are a richer alternative to checklist items: each one can have its
@@ -296,6 +264,42 @@ CREATE TABLE IF NOT EXISTS `tasks` (
     INDEX `idx_parent` (`parent_task_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- ============================================================
+-- CHECKLISTS
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS `checklists` (
+    `id`         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    `card_id`    INT UNSIGNED NOT NULL,
+    `task_id`    INT UNSIGNED DEFAULT NULL, -- NULL = on the card itself, otherwise on that task
+    `title`      VARCHAR(255) NOT NULL DEFAULT 'Checklist',
+    `position`   INT UNSIGNED NOT NULL DEFAULT 0,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (`card_id`) REFERENCES `cards`(`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_checklists_task` FOREIGN KEY (`task_id`) REFERENCES `tasks`(`id`) ON DELETE CASCADE,
+    INDEX `idx_card` (`card_id`),
+    INDEX `idx_checklist_task` (`task_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `checklist_items` (
+    `id`           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    `checklist_id` INT UNSIGNED NOT NULL,
+    `content`      VARCHAR(500) NOT NULL,
+    `is_checked`   TINYINT(1) NOT NULL DEFAULT 0,
+    `position`     INT UNSIGNED NOT NULL DEFAULT 0,
+    `assigned_to`  INT UNSIGNED DEFAULT NULL,
+    `due_date`     DATETIME DEFAULT NULL,
+    `checked_by`   INT UNSIGNED DEFAULT NULL,
+    `checked_at`   DATETIME DEFAULT NULL,
+    `accepted_at`  DATETIME DEFAULT NULL,
+    `created_at`   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (`checklist_id`) REFERENCES `checklists`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`assigned_to`) REFERENCES `users`(`id`) ON DELETE SET NULL,
+    FOREIGN KEY (`checked_by`) REFERENCES `users`(`id`) ON DELETE SET NULL,
+    INDEX `idx_checklist` (`checklist_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Rest of the task tables; `tasks` itself is above because checklists refer to it.
 CREATE TABLE IF NOT EXISTS `task_assignments` (
     `id`          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     `task_id`     INT UNSIGNED NOT NULL,

@@ -148,7 +148,7 @@ class BoardController extends Controller
 
         $itemsStmt = $db->prepare(
             "SELECT ci.id, ci.content, ci.due_date, ci.is_checked,
-                    ch.card_id, c.title AS card_title, c.is_archived AS card_archived,
+                    ch.card_id, ch.task_id, c.title AS card_title, c.is_archived AS card_archived,
                     l.board_id, b.title AS board_title, b.background_color AS board_color
              FROM checklist_items ci
              JOIN checklists ch ON ci.checklist_id = ch.id
@@ -162,9 +162,26 @@ class BoardController extends Controller
         $itemsStmt->execute($boardIds);
         $items = $itemsStmt->fetchAll();
 
+        // Tasks and sub-tasks travel as items: same fields, plus kind = 'task'.
+        $tasksStmt = $db->prepare(
+            "SELECT t.id, t.id AS task_id, 'task' AS kind, t.due_date, t.is_complete AS is_checked,
+                    CASE WHEN p.id IS NULL THEN t.title ELSE CONCAT(p.title, ' › ', t.title) END AS content,
+                    t.card_id, c.title AS card_title, c.is_archived AS card_archived,
+                    l.board_id, b.title AS board_title, b.background_color AS board_color
+             FROM tasks t
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             JOIN cards c ON t.card_id = c.id
+             JOIN lists l ON c.list_id = l.id
+             JOIN boards b ON b.id = l.board_id
+             WHERE l.board_id IN ($placeholders)
+               AND t.due_date IS NOT NULL
+             ORDER BY t.due_date ASC"
+        );
+        $tasksStmt->execute($boardIds);
+
         $this->json([
             'cards' => $cards,
-            'items' => $items,
+            'items' => array_merge($items, $tasksStmt->fetchAll()),
         ]);
     }
 

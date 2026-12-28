@@ -72,8 +72,9 @@ if ($lastEventId === null) {
     $lastEventId = (int) $stmt->fetchColumn();
 }
 
-// Send initial connection event
-echo "event: connected\ndata: {\"status\":\"ok\"}\n\n";
+// Send initial connection event. The id gives the client a position to resume
+// from even if nothing else arrives before the connection drops.
+echo "id: {$lastEventId}\nevent: connected\ndata: {\"status\":\"ok\"}\n\n";
 if (ob_get_level()) ob_flush();
 flush();
 

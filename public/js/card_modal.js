@@ -7,6 +7,28 @@ const CardModal = {
     boardLabels: [],
     // Suppression: ignore SSE events for this card for a short window after local action
     _suppressUntil: 0,
+    // Files waiting for their comment to be sent, per composer. Kept here so
+    // they survive closing and re-rendering the card (not a page reload).
+    _staged: {},
+
+    stagedFor(key) {
+        return this._staged[key] = this._staged[key] || [];
+    },
+
+    // Checklists on the card plus those on the open task page. Both render
+    // inside this modal and share the handlers below.
+    allChecklists() {
+        const onTask = (typeof TaskView !== 'undefined' && TaskView.openTask?.checklists) || [];
+        return [...(this.currentCard?.checklists || []), ...onTask];
+    },
+
+    findChecklist(checklistId) {
+        return this.allChecklists().find(cl => parseInt(cl.id) === parseInt(checklistId));
+    },
+
+    findChecklistItem(itemId) {
+        return this.allChecklists().flatMap(cl => cl.items).find(i => parseInt(i.id) === parseInt(itemId));
+    },
 
     suppressSSE() {
         this._suppressUntil = Date.now() + 3000; // 3 second window
@@ -76,11 +98,16 @@ const CardModal = {
     render() {
         const c = this.currentCard;
         const existing = document.getElementById('cardDetailModal');
+        // Same card again (a live update or a saved change): stay in place.
+        const sameCard = existing && existing.dataset.cardId === String(c.id);
+        const scrollTop = sameCard ? existing.scrollTop : 0;
+        Drafts.captureFocus();
         if (existing) existing.remove();
 
         const overlay = document.createElement('div');
         overlay.id = 'cardDetailModal';
         overlay.className = 'modal-overlay card-detail-modal';
+        overlay.dataset.cardId = c.id;
 
         const archivedLabel = c.is_archived == 1
             ? '<span class="card-archived-label">(Archived)&nbsp;</span>'
@@ -147,6 +174,27 @@ const CardModal = {
         if (typeof TaskView !== 'undefined') {
             TaskView.bootstrap(this.currentCard, this.boardMembers);
         }
+        this.reopenDrafts();
+        overlay.scrollTop = scrollTop;
+        Drafts.restoreFocus();
+    },
+
+    // Put unsent text back, opening the edit / reply form it was typed in.
+    reopenDrafts() {
+        const c = this.currentCard;
+        this.attachChecklistDrafts();
+        const comments = c.comments || [];
+        comments.filter(cm => Drafts.wantOpen(`comment-edit:${cm.id}`))
+            .forEach(cm => this.editComment(cm.id, false));
+        // One reply form at a time; the others come back when Reply is clicked.
+        const reply = comments.find(cm => Drafts.wantOpen(`card:${c.id}:reply:${cm.id}`));
+        if (reply) this.showInlineReplyForm(reply.id, reply.author_name, false);
+    },
+
+    attachChecklistDrafts() {
+        document.querySelectorAll('#cardDetailModal .add-item-input').forEach(input => {
+            Drafts.attach(input, `checklist:${input.dataset.checklistId}:add`, { hint: false });
+        });
     },
 
     renderCoordinatorSection() {
@@ -294,48 +342,50 @@ const CardModal = {
         return `<div id="checklistsContainer">${html}</div>`;
     },
 
+    renderChecklistItem(item, checklistId) {
+        let meta = '';
+        if (item.assigned_to_name) {
+            meta += `<span class="cl-item-assignee" title="${App.escapeHtml(item.assigned_to_name)}">${App.avatarHtml(item.assigned_to_name, 'sm')}</span>`;
+        }
+        if (item.due_date) {
+            const due = App.formatDueDate(item.due_date);
+            const cls = item.is_checked ? 'complete' : due.class;
+            meta += `<span class="cl-item-due ${cls}">${App.escapeHtml(due.text)}</span>`;
+        }
+        // Accept button — visible only if the current user is the assignee
+        // and the item hasn't been accepted yet. Accepted items show a
+        // small confirmation pill instead.
+        const meAssigned = parseInt(item.assigned_to) === App.userId;
+        let acceptHtml = '';
+        if (item.accepted_at) {
+            acceptHtml = `<span class="cl-item-accepted" title="Accepted on ${App.escapeHtml(item.accepted_at)}">&#10003; Accepted</span>`;
+        } else if (meAssigned) {
+            acceptHtml = `<button class="cl-item-accept-btn" data-item-id="${item.id}" title="Accept this item">Accept</button>`;
+        }
+        if (acceptHtml) meta += acceptHtml;
+
+        return `
+            <div class="checklist-item ${item.is_checked ? 'checked' : ''}" data-item-id="${item.id}">
+                <input type="checkbox" ${item.is_checked ? 'checked' : ''} data-item-id="${item.id}" data-checklist-id="${checklistId}">
+                <span class="checklist-item-content">${App.escapeHtml(item.content)}</span>
+                <div class="cl-item-meta">${meta}</div>
+                <button class="cl-item-edit-btn" data-item-id="${item.id}" data-checklist-id="${checklistId}" title="Edit">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                </button>
+                <button class="cl-item-assign-btn" data-item-id="${item.id}" data-checklist-id="${checklistId}" title="Assign / Due date">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="7" r="4"/><path d="M5.5 21v-2a5.5 5.5 0 0 1 11 0v2"/></svg>
+                </button>
+                <button class="delete-item" data-item-id="${item.id}" data-checklist-id="${checklistId}">&times;</button>
+            </div>
+        `;
+    },
+
     renderSingleChecklist(cl) {
         const total = cl.items.length;
         const checked = cl.items.filter(i => i.is_checked).length;
         const pct = total > 0 ? Math.round((checked / total) * 100) : 0;
 
-        const items = cl.items.map(item => {
-            let meta = '';
-            if (item.assigned_to_name) {
-                meta += `<span class="cl-item-assignee" title="${App.escapeHtml(item.assigned_to_name)}">${App.avatarHtml(item.assigned_to_name, 'sm')}</span>`;
-            }
-            if (item.due_date) {
-                const due = App.formatDueDate(item.due_date);
-                const cls = item.is_checked ? 'complete' : due.class;
-                meta += `<span class="cl-item-due ${cls}">${App.escapeHtml(due.text)}</span>`;
-            }
-            // Accept button — visible only if the current user is the assignee
-            // and the item hasn't been accepted yet. Accepted items show a
-            // small confirmation pill instead.
-            const meAssigned = parseInt(item.assigned_to) === App.userId;
-            let acceptHtml = '';
-            if (item.accepted_at) {
-                acceptHtml = `<span class="cl-item-accepted" title="Accepted on ${App.escapeHtml(item.accepted_at)}">&#10003; Accepted</span>`;
-            } else if (meAssigned) {
-                acceptHtml = `<button class="cl-item-accept-btn" data-item-id="${item.id}" title="Accept this item">Accept</button>`;
-            }
-            if (acceptHtml) meta += acceptHtml;
-
-            return `
-                <div class="checklist-item ${item.is_checked ? 'checked' : ''}" data-item-id="${item.id}">
-                    <input type="checkbox" ${item.is_checked ? 'checked' : ''} data-item-id="${item.id}" data-checklist-id="${cl.id}">
-                    <span class="checklist-item-content">${App.escapeHtml(item.content)}</span>
-                    <div class="cl-item-meta">${meta}</div>
-                    <button class="cl-item-edit-btn" data-item-id="${item.id}" data-checklist-id="${cl.id}" title="Edit">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                    </button>
-                    <button class="cl-item-assign-btn" data-item-id="${item.id}" data-checklist-id="${cl.id}" title="Assign / Due date">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="7" r="4"/><path d="M5.5 21v-2a5.5 5.5 0 0 1 11 0v2"/></svg>
-                    </button>
-                    <button class="delete-item" data-item-id="${item.id}" data-checklist-id="${cl.id}">&times;</button>
-                </div>
-            `;
-        }).join('');
+        const items = cl.items.map(item => this.renderChecklistItem(item, cl.id)).join('');
 
         return `
             <div class="card-section checklist-section" data-checklist-id="${cl.id}">
@@ -548,7 +598,9 @@ const CardModal = {
     },
 
     closeModal() {
-        document.getElementById('cardDetailModal')?.remove();
+        const overlay = document.getElementById('cardDetailModal');
+        if (Drafts.pendingIn(overlay)) App.showToast('Your unsent text is kept as a draft.', 'info');
+        overlay?.remove();
         this.currentCard = null;
         const url = new URL(window.location);
         url.searchParams.delete('card');
@@ -610,22 +662,29 @@ const CardModal = {
         const descEdit = document.getElementById('descEdit');
         const descActions = document.getElementById('descActions');
 
-        const showDescEdit = () => {
+        const showDescEdit = (focus = true) => {
             descDisplay.style.display = 'none';
             descPlaceholder.style.display = 'none';
             descEdit.style.display = 'block';
             descActions.style.display = 'block';
-            descEdit.focus();
+            if (focus) descEdit.focus();
         };
 
-        descDisplay?.addEventListener('click', showDescEdit);
-        descPlaceholder?.addEventListener('click', showDescEdit);
+        descDisplay?.addEventListener('click', () => showDescEdit());
+        descPlaceholder?.addEventListener('click', () => showDescEdit());
+
+        const descKey = `card:${c.id}:desc`;
+        if (descEdit) {
+            Drafts.attach(descEdit, descKey, { base: c.description || '' });
+            if (Drafts.wantOpen(descKey)) showDescEdit(false);
+        }
 
         document.getElementById('saveDesc')?.addEventListener('click', async () => {
             const desc = descEdit.value.trim();
             this.suppressSSE();
             await App.api('cards.update', { id: c.id, description: desc });
             c.description = desc;
+            Drafts.clear(descKey, desc);
             descEdit.style.display = 'none';
             descActions.style.display = 'none';
             if (desc) {
@@ -643,6 +702,7 @@ const CardModal = {
             descEdit.style.display = 'none';
             descActions.style.display = 'none';
             descEdit.value = c.description || '';
+            Drafts.clear(descKey);
             if (c.description) {
                 descDisplay.style.display = 'block';
             } else {
@@ -689,10 +749,13 @@ const CardModal = {
             );
         }
 
+        Drafts.attach(document.getElementById('newComment'), `card:${c.id}:comment`);
+
         // File staging for the main composer. Files queue up locally; they
         // upload after the comment row is created so they get the right
         // comment_id.
-        this._newCommentStaged = [];
+        this._newCommentStaged = this.stagedFor(`card:${c.id}`);
+        this.renderStagedFiles(document.getElementById('newCommentStaged'), this._newCommentStaged);
         this.attachFileStaging(
             document.getElementById('newCommentAttachBtn'),
             document.getElementById('newCommentStaged'),
@@ -762,8 +825,7 @@ const CardModal = {
             }
             if (e.target.matches('.checklist-title-edit') && e.key === 'Escape') {
                 // Revert to the stored title and lose focus without saving.
-                const id = parseInt(e.target.dataset.checklistId);
-                const cl = this.currentCard.checklists?.find(x => x.id === id);
+                const cl = this.findChecklist(e.target.dataset.checklistId);
                 if (cl) e.target.value = cl.title;
                 e.target.blur();
             }
@@ -774,7 +836,7 @@ const CardModal = {
         overlay.addEventListener('blur', async (e) => {
             if (!e.target.matches('.checklist-title-edit')) return;
             const id = parseInt(e.target.dataset.checklistId);
-            const cl = this.currentCard.checklists?.find(x => x.id === id);
+            const cl = this.findChecklist(id);
             if (!cl) return;
             const newTitle = e.target.value.trim();
             if (!newTitle) {
@@ -840,6 +902,7 @@ const CardModal = {
                 + textarea.value.substring(cursorPos);
             textarea.selectionStart = textarea.selectionEnd = start + name.length + 2;
             closeDropdown();
+            textarea.dispatchEvent(new Event('input', { bubbles: true })); // keeps the draft current
             textarea.focus();
         };
 
@@ -924,7 +987,7 @@ const CardModal = {
     },
 
     // ---- Inline reply form ----
-    showInlineReplyForm(parentCommentId, authorName) {
+    showInlineReplyForm(parentCommentId, authorName, focus = true) {
         // Remove any existing inline reply form
         document.querySelectorAll('.inline-reply-form').forEach(f => f.remove());
 
@@ -967,7 +1030,9 @@ const CardModal = {
         repliesContainer.insertBefore(form, repliesContainer.firstChild);
 
         const textarea = form.querySelector('.inline-reply-textarea');
-        textarea.focus();
+        const draftKey = `card:${this.currentCard.id}:reply:${parentCommentId}`;
+        Drafts.attach(textarea, draftKey);
+        if (focus) textarea.focus();
 
         // Wire up @mention for this textarea too — but only on regular
         // boards. Personal boards have no other members to tag.
@@ -982,7 +1047,8 @@ const CardModal = {
         }
 
         // File staging for the inline reply.
-        const replyStaged = [];
+        const replyStaged = this.stagedFor(`reply:${parentCommentId}`);
+        this.renderStagedFiles(form.querySelector('.inline-reply-staged'), replyStaged);
         this.attachFileStaging(
             form.querySelector('.inline-reply-attach'),
             form.querySelector('.inline-reply-staged'),
@@ -1012,6 +1078,8 @@ const CardModal = {
                         attachments: [],
                     };
                     this.currentCard.comments.push(newComment);
+                    Drafts.clear(draftKey);
+                    replyStaged.length = 0;
                     form.remove();
                     repliesContainer.insertAdjacentHTML('afterbegin', this.renderSingleComment(newComment, newDepth));
                     if (stagedFiles.length) {
@@ -1031,11 +1099,13 @@ const CardModal = {
                 form.querySelector('.inline-reply-submit').click();
             }
             if (e.key === 'Escape') {
-                form.remove();
+                form.remove(); // the text stays as a draft; Cancel drops it
             }
         });
 
         form.querySelector('.inline-reply-cancel').addEventListener('click', () => {
+            Drafts.clear(draftKey);
+            replyStaged.length = 0;
             form.remove();
         });
     },
@@ -1093,6 +1163,7 @@ const CardModal = {
                 }
 
                 textarea.value = '';
+                Drafts.clear(`card:${this.currentCard.id}:comment`);
                 textarea.placeholder = this.isPersonalBoard()
                     ? 'Write a note...'
                     : 'Write a comment... Use @ to mention members';
@@ -1112,7 +1183,7 @@ const CardModal = {
         }
     },
 
-    async editComment(commentId) {
+    editComment(commentId, focus = true) {
         const comment = this.currentCard.comments.find(cm => cm.id === commentId);
         if (!comment) return;
 
@@ -1138,10 +1209,12 @@ const CardModal = {
 
         const editArea = commentEl.querySelector('.comment-edit-textarea');
         const dropdown = commentEl.querySelector('.comment-edit-mention-dropdown');
+        const draftKey = `comment-edit:${commentId}`;
         editArea.value = originalText;
-        editArea.focus();
+        Drafts.attach(editArea, draftKey, { base: originalText });
+        if (focus) editArea.focus();
         // Place caret at end so the user can keep typing.
-        editArea.selectionStart = editArea.selectionEnd = originalText.length;
+        editArea.selectionStart = editArea.selectionEnd = editArea.value.length;
         // Wire @mention autocomplete to this specific textarea + dropdown pair
         // so adding a new tag mid-edit works. Skipped on personal boards
         // (no other members to mention).
@@ -1169,6 +1242,7 @@ const CardModal = {
         });
 
         const restoreDisplay = (body) => {
+            Drafts.clear(draftKey);
             commentEl.classList.remove('is-editing');
             commentEl.innerHTML = this.formatCommentBody(body);
         };
@@ -1192,8 +1266,7 @@ const CardModal = {
                     timeEl.textContent += ' (edited)';
                 }
             } catch (e) {
-                App.showToast(e.message, 'error');
-                restoreDisplay(originalText);
+                App.showToast(e.message, 'error'); // the editor stays open with the text
             }
         });
 
@@ -1203,8 +1276,7 @@ const CardModal = {
     },
 
     editChecklistItem(itemId, checklistId) {
-        const list = this.currentCard.checklists.find(cl => cl.id === checklistId);
-        const item = list?.items.find(i => i.id === itemId);
+        const item = this.findChecklistItem(itemId);
         if (!item) return;
 
         const itemEl = document.querySelector(`.checklist-item[data-item-id="${itemId}"]`);
@@ -1228,6 +1300,7 @@ const CardModal = {
                 return;
             }
             saving = true;
+            this.suppressSSE();
             try {
                 await App.api('checklists.update_item', { id: itemId, content: newContent });
                 item.content = newContent;
@@ -1265,19 +1338,27 @@ const CardModal = {
     },
 
     // ---- Checklists (local DOM updates) ----
-    async addChecklist() {
+    // On the card, or on a task when `task` (the open task page) is given.
+    async addChecklist(task = null) {
         const title = prompt('Checklist title:', 'Checklist');
         if (!title) return;
 
         this.suppressSSE();
         try {
-            const res = await App.api('checklists.create', { card_id: this.currentCard.id, title });
+            const res = await App.api('checklists.create', {
+                card_id: this.currentCard.id,
+                task_id: task ? task.id : null,
+                title,
+            });
             if (res.success) {
-                const newCl = { id: res.checklist_id, title, items: [], position: (this.currentCard.checklists || []).length };
-                this.currentCard.checklists = this.currentCard.checklists || [];
-                this.currentCard.checklists.push(newCl);
-                const container = document.getElementById('checklistsContainer');
+                const owner = task || this.currentCard;
+                owner.checklists = owner.checklists || [];
+                const newCl = { id: res.checklist_id, title, items: [], position: owner.checklists.length };
+                owner.checklists.push(newCl);
+                const container = document.getElementById(task ? 'taskChecklists' : 'checklistsContainer');
+                container.querySelector('.task-empty')?.remove();
                 container.insertAdjacentHTML('beforeend', this.renderSingleChecklist(newCl));
+                this.attachChecklistDrafts();
                 this.refreshBoardCard();
             }
         } catch (e) {
@@ -1289,7 +1370,9 @@ const CardModal = {
         this.suppressSSE();
         try {
             await App.api('checklists.delete', { id: checklistId });
-            this.currentCard.checklists = this.currentCard.checklists.filter(cl => cl.id !== checklistId);
+            [this.currentCard, typeof TaskView !== 'undefined' ? TaskView.openTask : null].forEach(owner => {
+                if (owner?.checklists) owner.checklists = owner.checklists.filter(cl => cl.id !== checklistId);
+            });
             document.querySelector(`.checklist-section[data-checklist-id="${checklistId}"]`)?.remove();
             this.refreshBoardCard();
         } catch (e) {
@@ -1301,20 +1384,10 @@ const CardModal = {
         this.suppressSSE();
         try {
             await App.api('checklists.toggle_item', { id: itemId, is_checked: checked });
-            for (const cl of this.currentCard.checklists) {
-                const item = cl.items.find(i => i.id === itemId);
-                if (item) { item.is_checked = checked ? 1 : 0; break; }
-            }
-            const section = document.querySelector(`.checklist-section[data-checklist-id="${checklistId}"]`);
-            if (section) {
-                const items = section.querySelectorAll('.checklist-item input[type="checkbox"]');
-                const total = items.length;
-                const done = Array.from(items).filter(i => i.checked).length;
-                const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-                section.querySelector('.checklist-progress-fill').style.width = pct + '%';
-                const itemEl = section.querySelector(`.checklist-item[data-item-id="${itemId}"]`);
-                if (itemEl) itemEl.classList.toggle('checked', checked);
-            }
+            const item = this.findChecklistItem(itemId);
+            if (item) item.is_checked = checked ? 1 : 0;
+            document.querySelector(`.checklist-item[data-item-id="${itemId}"]`)?.classList.toggle('checked', checked);
+            this.updateChecklistProgress(checklistId);
             this.refreshBoardCard();
         } catch (e) {
             App.showToast(e.message, 'error');
@@ -1331,35 +1404,11 @@ const CardModal = {
             const res = await App.api('checklists.add_item', { checklist_id: checklistId, content });
             if (res.success) {
                 const newItem = { id: res.item_id, content, is_checked: 0, position: 0 };
-                const cl = this.currentCard.checklists.find(c => c.id === checklistId);
-                if (cl) cl.items.push(newItem);
-                // Insert into DOM
-                const itemsContainer = document.querySelector(`.checklist-items-list[data-checklist-id="${checklistId}"]`);
-                if (itemsContainer) {
-                    itemsContainer.insertAdjacentHTML('beforeend', `
-                        <div class="checklist-item" data-item-id="${newItem.id}">
-                            <input type="checkbox" data-item-id="${newItem.id}" data-checklist-id="${checklistId}">
-                            <span class="checklist-item-content">${App.escapeHtml(content)}</span>
-                            <div class="cl-item-meta"></div>
-                            <button class="cl-item-edit-btn" data-item-id="${newItem.id}" data-checklist-id="${checklistId}" title="Edit">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                            </button>
-                            <button class="cl-item-assign-btn" data-item-id="${newItem.id}" data-checklist-id="${checklistId}" title="Assign / Due date">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="7" r="4"/><path d="M5.5 21v-2a5.5 5.5 0 0 1 11 0v2"/></svg>
-                            </button>
-                            <button class="delete-item" data-item-id="${newItem.id}" data-checklist-id="${checklistId}">&times;</button>
-                        </div>
-                    `);
-                }
-                // Update progress bar
-                const section = document.querySelector(`.checklist-section[data-checklist-id="${checklistId}"]`);
-                if (section) {
-                    const items = section.querySelectorAll('.checklist-item input[type="checkbox"]');
-                    const total = items.length;
-                    const done = Array.from(items).filter(i => i.checked).length;
-                    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-                    section.querySelector('.checklist-progress-fill').style.width = pct + '%';
-                }
+                this.findChecklist(checklistId)?.items.push(newItem);
+                document.querySelector(`.checklist-items-list[data-checklist-id="${checklistId}"]`)
+                    ?.insertAdjacentHTML('beforeend', this.renderChecklistItem(newItem, checklistId));
+                this.updateChecklistProgress(checklistId);
+                Drafts.clear(`checklist:${checklistId}:add`);
                 input.value = '';
                 input.focus();
                 this.refreshBoardCard();
@@ -1369,18 +1418,22 @@ const CardModal = {
         }
     },
 
+    updateChecklistProgress(checklistId) {
+        const section = document.querySelector(`.checklist-section[data-checklist-id="${checklistId}"]`);
+        if (!section) return;
+        const boxes = Array.from(section.querySelectorAll('.checklist-item input[type="checkbox"]'));
+        const done = boxes.filter(b => b.checked).length;
+        const pct = boxes.length ? Math.round((done / boxes.length) * 100) : 0;
+        section.querySelector('.checklist-progress-fill').style.width = pct + '%';
+    },
+
     async acceptChecklistItem(itemId) {
         this.suppressSSE();
         try {
             const res = await App.api('checklists.accept_item', { id: itemId });
             // Mark the item locally and swap the button for the accepted pill.
-            for (const cl of (this.currentCard.checklists || [])) {
-                const item = cl.items.find(i => parseInt(i.id) === itemId);
-                if (item) {
-                    item.accepted_at = res.accepted_at || new Date().toISOString();
-                    break;
-                }
-            }
+            const item = this.findChecklistItem(itemId);
+            if (item) item.accepted_at = res.accepted_at || new Date().toISOString();
             const itemEl = document.querySelector(`.checklist-item[data-item-id="${itemId}"]`);
             const acceptBtn = itemEl?.querySelector('.cl-item-accept-btn');
             if (acceptBtn) {
@@ -1396,18 +1449,10 @@ const CardModal = {
         this.suppressSSE();
         try {
             await App.api('checklists.delete_item', { id: itemId });
-            const cl = this.currentCard.checklists.find(c => c.id === checklistId);
+            const cl = this.findChecklist(checklistId);
             if (cl) cl.items = cl.items.filter(i => i.id !== itemId);
             document.querySelector(`.checklist-item[data-item-id="${itemId}"]`)?.remove();
-            // Update progress bar
-            const section = document.querySelector(`.checklist-section[data-checklist-id="${checklistId}"]`);
-            if (section) {
-                const items = section.querySelectorAll('.checklist-item input[type="checkbox"]');
-                const total = items.length;
-                const done = Array.from(items).filter(i => i.checked).length;
-                const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-                section.querySelector('.checklist-progress-fill').style.width = pct + '%';
-            }
+            this.updateChecklistProgress(checklistId);
             this.refreshBoardCard();
         } catch (e) {
             App.showToast(e.message, 'error');
@@ -1415,12 +1460,7 @@ const CardModal = {
     },
 
     showChecklistItemEditor(itemId, checklistId) {
-        // Find the item data
-        let itemData = null;
-        for (const cl of this.currentCard.checklists) {
-            const found = cl.items.find(i => i.id === itemId);
-            if (found) { itemData = found; break; }
-        }
+        const itemData = this.findChecklistItem(itemId);
         if (!itemData) return;
 
         // Stored value can be 'YYYY-MM-DD' (legacy DATE rows) or
@@ -1473,12 +1513,11 @@ const CardModal = {
             this.suppressSSE();
             try {
                 await App.api('checklists.update_item', { id: itemId, assigned_to: assignedTo, due_date: dueDate });
-                itemData.assigned_to = assignedTo ? parseInt(assignedTo) : null;
-                itemData.assigned_to_name = assignedTo ? this.boardMembers.find(m => m.id === parseInt(assignedTo))?.display_name : null;
-                itemData.due_date = dueDate;
                 modal.remove();
-                // Re-render the checklist to update the meta display
-                this.open(this.currentCard.id);
+                // Reload: a new due date can change the order of the items.
+                const onCard = (this.currentCard.checklists || []).some(cl => cl.id === checklistId);
+                if (onCard) this.open(this.currentCard.id);
+                else TaskView.openTaskPage(TaskView.openTaskId, false);
             } catch (e) {
                 App.showToast(e.message, 'error');
             }

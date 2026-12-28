@@ -22,6 +22,8 @@ define('NOTIF_DUE_CHANGED', 'due_changed');
 define('NOTIF_BOARD_INVITED', 'board_invited');
 define('NOTIF_TASK_ASSIGNED', 'task_assigned');
 define('NOTIF_TASK_ACCEPTED', 'task_accepted');
+define('NOTIF_TASK_CREATED', 'task_created');
+define('NOTIF_TASK_COMPLETED', 'task_completed');
 define('NOTIF_CHECKLIST_ACCEPTED', 'checklist_accepted');
 define('NOTIF_VIDEO_READY', 'video_ready');
 

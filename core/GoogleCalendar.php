@@ -596,7 +596,7 @@ class GoogleCalendar
         // item
         $stmt = $db->prepare(
             "SELECT ci.id, ci.content, ci.due_date, ci.is_checked,
-                    ch.card_id, c.title AS card_title,
+                    ch.card_id, ch.task_id, c.title AS card_title,
                     l.board_id, b.title AS board_title
              FROM checklist_items ci
              JOIN checklists ch ON ci.checklist_id = ch.id
@@ -617,6 +617,7 @@ class GoogleCalendar
         return [
             'entity_type' => 'item',
             'entity_id'   => (int) $r['id'],
+            'task_id'     => (int) $r['task_id'],
             'title'       => $r['content'],
             'description' => '',
             'due_date'    => $r['due_date'],
@@ -677,7 +678,7 @@ class GoogleCalendar
         // Checklist items: assigned to user (or sitting on personal board).
         $itemStmt = $db->prepare(
             "SELECT DISTINCT ci.id, ci.content, ci.due_date, ci.is_checked,
-                    ch.card_id, c.title AS card_title, c.is_archived AS card_archived,
+                    ch.card_id, ch.task_id, c.title AS card_title, c.is_archived AS card_archived,
                     l.board_id, b.title AS board_title
              FROM checklist_items ci
              JOIN checklists ch ON ci.checklist_id = ch.id
@@ -695,6 +696,7 @@ class GoogleCalendar
             $out[] = [
                 'entity_type'  => 'item',
                 'entity_id'    => (int) $r['id'],
+                'task_id'      => (int) $r['task_id'],
                 'title'        => $r['content'],
                 'description'  => '',
                 'due_date'     => $r['due_date'],
@@ -748,9 +750,10 @@ class GoogleCalendar
         $baseUrl = rtrim($config['base_url'], '/');
         $cardUrl = $baseUrl . '/index.php?page=board&id=' . (int) $entity['board_id']
                  . '&card=' . (int) $entity['card_id'];
-        // Tasks deep-link straight to their own sub-page.
-        if ($entity['entity_type'] === 'task') {
-            $cardUrl .= '&task=' . (int) $entity['entity_id'];
+        // Tasks (and items on a task's checklist) deep-link to the task page.
+        $taskId = $entity['entity_type'] === 'task' ? $entity['entity_id'] : ($entity['task_id'] ?? 0);
+        if ($taskId) {
+            $cardUrl .= '&task=' . (int) $taskId;
         }
 
         // If the stored due_date carries a non-midnight time component

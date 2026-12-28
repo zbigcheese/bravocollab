@@ -45,7 +45,7 @@ $q = trim((string) ($_GET['q'] ?? ''));
     <h1>Search</h1>
     <form class="search-page-form" id="searchPageForm" autocomplete="off">
         <input type="text" id="searchPageInput" name="q" class="search-page-input"
-               placeholder="Search cards, descriptions, checklist items, comments..."
+               placeholder="Search cards, tasks, checklist items, comments, files..."
                value="<?php echo htmlspecialchars($q, ENT_QUOTES); ?>" autofocus>
         <button type="submit" class="btn btn-primary">Search</button>
     </form>

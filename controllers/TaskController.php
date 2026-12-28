@@ -135,6 +135,10 @@ class TaskController extends Controller
         $this->publishSSE($boardId, SSE_TASK_CHANGED, ['card_id' => $cardId]);
         $this->logActivity($boardId, $cardId, 'task_created', ['task_id' => $taskId, 'title' => $title]);
 
+        // Whoever follows the card hears about new work on it. Assignees come
+        // later, through assign().
+        $this->notifyTaskEvent(['id' => $taskId, 'card_id' => $cardId, 'title' => $title], $boardId, NOTIF_TASK_CREATED);
+
         $this->json(['success' => true, 'task_id' => $taskId]);
     }
 
@@ -207,6 +211,21 @@ class TaskController extends Controller
             ->prepare('UPDATE tasks SET ' . implode(', ', $updates) . ' WHERE id = :id')
             ->execute($params);
 
+        $task['title'] = $params['title'] ?? $task['title'];
+        if (array_key_exists('due', $params)) {
+            $this->notifyDueChange(
+                $task['due_date'],
+                $params['due'],
+                $this->taskNotifPayload($task, $boardId),
+                $this->taskAssigneeIds($taskId)
+            );
+        }
+        // Un-completing stays silent, same as cards and checklist items.
+        if (($params['ic'] ?? 0) === 1 && (int) $task['is_complete'] === 0) {
+            $this->notifyTaskEvent($task, $boardId, NOTIF_TASK_COMPLETED);
+            $this->logActivity($boardId, (int) $task['card_id'], 'task_completed', ['task_id' => $taskId, 'title' => $task['title']]);
+        }
+
         $this->publishSSE($boardId, SSE_TASK_CHANGED, ['card_id' => (int) $task['card_id']]);
 
         $this->json(['success' => true]);
@@ -247,6 +266,16 @@ class TaskController extends Controller
         $affected = array_map('intval', $childStmt->fetchAll(PDO::FETCH_COLUMN));
         $affected[] = $taskId;
 
+        // Same for the items of checklists on those tasks. The checklists are
+        // deleted explicitly in case the host skipped the foreign key.
+        $ph = implode(',', array_fill(0, count($affected), '?'));
+        $itemStmt = Database::get()->prepare(
+            "SELECT ci.id FROM checklist_items ci JOIN checklists ch ON ch.id = ci.checklist_id WHERE ch.task_id IN ($ph)"
+        );
+        $itemStmt->execute($affected);
+        $affectedItems = $itemStmt->fetchAll(PDO::FETCH_COLUMN);
+        Database::get()->prepare("DELETE FROM checklists WHERE task_id IN ($ph)")->execute($affected);
+
         Database::get()->prepare('DELETE FROM tasks WHERE id = :id')
             ->execute(['id' => $taskId]);
 
@@ -257,6 +286,7 @@ class TaskController extends Controller
         // syncTaskForAll still resolves recipients from the existing event
         // mappings, so deleted tasks drop out of connected Google calendars.
         $this->pushGoogleSync('task', $affected);
+        $this->pushGoogleSync('item', $affectedItems);
     }
 
     public function assign(): void
@@ -274,23 +304,15 @@ class TaskController extends Controller
         $boardId = $this->getBoardIdForCard((int) $task['card_id']);
         $this->requireBoardAccess($boardId);
 
-        Database::get()->prepare(
+        $ins = Database::get()->prepare(
             'INSERT IGNORE INTO task_assignments (task_id, user_id) VALUES (:tid, :uid)'
-        )->execute(['tid' => $taskId, 'uid' => $userId]);
+        );
+        $ins->execute(['tid' => $taskId, 'uid' => $userId]);
 
-        // Notify assignee.
-        $cardStmt = Database::get()->prepare('SELECT title FROM cards WHERE id = :id');
-        $cardStmt->execute(['id' => $task['card_id']]);
-        $cardTitle = ($cardStmt->fetch())['title'] ?? '';
-
-        $this->createNotification($userId, NOTIF_TASK_ASSIGNED, [
-            'board_id'   => $boardId,
-            'card_id'    => (int) $task['card_id'],
-            'card_title' => $cardTitle,
-            'task_id'    => $taskId,
-            'task_title' => $task['title'],
-            'actor_name' => Auth::userName(),
-        ]);
+        // Notify the assignee, but not again if they were already on the task.
+        if ($ins->rowCount() > 0) {
+            $this->createNotification($userId, NOTIF_TASK_ASSIGNED, $this->taskNotifPayload($task, $boardId));
+        }
 
         $this->publishSSE($boardId, SSE_TASK_CHANGED, ['card_id' => (int) $task['card_id']]);
 
@@ -369,19 +391,11 @@ class TaskController extends Controller
         )->execute(['at' => $now, 'tid' => $taskId, 'uid' => Auth::userId()]);
 
         // Notify the card coordinator.
-        $coordStmt = $db->prepare('SELECT coordinator_id, title FROM cards WHERE id = :id');
+        $coordStmt = $db->prepare('SELECT coordinator_id FROM cards WHERE id = :id');
         $coordStmt->execute(['id' => $task['card_id']]);
-        $card = $coordStmt->fetch();
-        $coordId = (int) ($card['coordinator_id'] ?? 0);
+        $coordId = (int) $coordStmt->fetchColumn();
         if ($coordId > 0) {
-            $this->createNotification($coordId, NOTIF_TASK_ACCEPTED, [
-                'board_id'   => $boardId,
-                'card_id'    => (int) $task['card_id'],
-                'card_title' => $card['title'] ?? '',
-                'task_id'    => $taskId,
-                'task_title' => $task['title'],
-                'actor_name' => Auth::userName(),
-            ]);
+            $this->createNotification($coordId, NOTIF_TASK_ACCEPTED, $this->taskNotifPayload($task, $boardId));
         }
 
         $this->publishSSE($boardId, SSE_TASK_CHANGED, ['card_id' => (int) $task['card_id']]);
@@ -418,24 +432,22 @@ class TaskController extends Controller
 
         $commentId = (int) $db->lastInsertId();
 
-        // Notify mentioned users — same algorithm as CommentController:
-        // resolve @<display_name> tokens against board members and notify
-        // each unique mentioned user once.
-        $cardStmt = $db->prepare('SELECT title FROM cards WHERE id = :id');
-        $cardStmt->execute(['id' => $task['card_id']]);
-        $cardTitle = ($cardStmt->fetch())['title'] ?? '';
-
-        $mentionPayload = [
-            'board_id'   => $boardId,
-            'card_id'    => (int) $task['card_id'],
-            'card_title' => $cardTitle,
-            'task_id'    => $taskId,
-            'task_title' => $task['title'],
-            'actor_name' => Auth::userName(),
-            'body'       => $body,
+        // Same audience as a comment on the card: task assignees and the
+        // card's subscribers, plus anyone mentioned. One notification each;
+        // a mention wins over the generic "commented".
+        $payload = $this->taskNotifPayload($task, $boardId) + [
+            'task_comment_id' => $commentId,
+            'body'            => mb_strlen($body) > 500 ? mb_substr($body, 0, 500) . '…' : $body,
         ];
-        foreach ($this->resolveMentions($body, $boardId) as $mentionedUserId) {
-            $this->createNotification($mentionedUserId, NOTIF_COMMENT_MENTION, $mentionPayload);
+        $mentioned  = $this->resolveMentions($body, $boardId);
+        $recipients = array_unique(array_merge(
+            $mentioned,
+            $this->taskAssigneeIds($taskId),
+            $this->cardSubscriberIds((int) $task['card_id'])
+        ));
+        foreach ($recipients as $uid) {
+            $type = in_array($uid, $mentioned, true) ? NOTIF_COMMENT_MENTION : NOTIF_COMMENT_ADDED;
+            $this->createNotification($uid, $type, $payload);
         }
 
         $this->publishSSE($boardId, SSE_TASK_CHANGED, ['card_id' => (int) $task['card_id']]);
@@ -750,7 +762,11 @@ class TaskController extends Controller
             'SELECT t.*,
                     (SELECT COUNT(*) FROM task_comments tc WHERE tc.task_id = t.id) AS comment_count,
                     (SELECT COUNT(*) FROM task_attachments ta WHERE ta.task_id = t.id) AS attachment_count,
-                    (SELECT COUNT(*) FROM tasks ch WHERE ch.parent_task_id = t.id) AS child_count
+                    (SELECT COUNT(*) FROM tasks ch WHERE ch.parent_task_id = t.id) AS child_count,
+                    (SELECT COUNT(*) FROM checklist_items ci JOIN checklists cl ON cl.id = ci.checklist_id
+                     WHERE cl.task_id = t.id) AS item_count,
+                    (SELECT COUNT(*) FROM checklist_items ci JOIN checklists cl ON cl.id = ci.checklist_id
+                     WHERE cl.task_id = t.id AND ci.is_checked = 1) AS item_done_count
              FROM tasks t
              WHERE t.card_id = :cid
              ORDER BY t.parent_task_id IS NULL DESC, t.position ASC'
@@ -868,6 +884,9 @@ class TaskController extends Controller
         $stmt->execute(['tid' => $task['id']]);
         $task['attachments'] = $stmt->fetchAll();
 
+        require_once __DIR__ . '/../models/Card.php';
+        $task['checklists'] = (new Card())->checklistsWithItems((int) $task['card_id'], (int) $task['id']);
+
         // Creator name (for the "created by" line in the UI)
         $stmt = $db->prepare('SELECT display_name FROM users WHERE id = :id');
         $stmt->execute(['id' => $task['created_by']]);
@@ -918,7 +937,8 @@ class TaskController extends Controller
 
     /**
      * Clone every task on $sourceCardId into $targetCardId. Preserves the
-     * parent→child structure and titles/descriptions/positions, but resets
+     * parent→child structure, titles/descriptions/positions and checklists
+     * (unchecked, no dates, assignees kept — as for card checklists), but resets
      * assignees, due_date, completion, comments, attachments — per the spec.
      * Called from CardController::cloneCard().
      */
@@ -975,6 +995,24 @@ class TaskController extends Controller
                 'by'    => $cloningUser,
             ]);
             $idMap[(int) $r['id']] = (int) $db->lastInsertId();
+        }
+
+        $lists = $db->prepare(
+            'SELECT id, task_id, title, position FROM checklists WHERE card_id = :cid AND task_id IS NOT NULL ORDER BY position ASC'
+        );
+        $lists->execute(['cid' => $sourceCardId]);
+        $insList = $db->prepare(
+            'INSERT INTO checklists (card_id, task_id, title, position) VALUES (:cid, :tid, :title, :pos)'
+        );
+        $insItems = $db->prepare(
+            'INSERT INTO checklist_items (checklist_id, content, position, assigned_to)
+             SELECT :new, content, position, assigned_to FROM checklist_items WHERE checklist_id = :old'
+        );
+        foreach ($lists->fetchAll() as $cl) {
+            $newTask = $idMap[(int) $cl['task_id']] ?? null;
+            if (!$newTask) continue;
+            $insList->execute(['cid' => $targetCardId, 'tid' => $newTask, 'title' => $cl['title'], 'pos' => $cl['position']]);
+            $insItems->execute(['new' => (int) $db->lastInsertId(), 'old' => $cl['id']]);
         }
     }
 }

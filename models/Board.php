@@ -118,9 +118,9 @@ class Board extends Model
                     (SELECT COUNT(*) FROM comments cm WHERE cm.card_id = c.id) as comment_count,
                     (EXISTS(SELECT 1 FROM card_watchers cw WHERE cw.card_id = c.id AND cw.user_id = :uid)) as is_watching,
                     (SELECT CONCAT(
-                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id AND ci.is_checked = 1),
+                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id AND ch.task_id IS NULL AND ci.is_checked = 1),
                         "/",
-                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id)
+                        (SELECT COUNT(*) FROM checklist_items ci JOIN checklists ch ON ci.checklist_id = ch.id WHERE ch.card_id = c.id AND ch.task_id IS NULL)
                     )) as checklist_progress
                  FROM cards c
                  LEFT JOIN card_labels cl ON c.id = cl.card_id
@@ -183,7 +183,7 @@ class Board extends Model
         $dueItems = $this->query(
             'SELECT ci.id, ci.checklist_id, ci.content, ci.is_checked, ci.due_date,
                     ci.assigned_to, ua.display_name AS assigned_to_name,
-                    ch.card_id, c.is_archived AS card_archived, c.title AS card_title
+                    ch.card_id, ch.task_id, c.is_archived AS card_archived, c.title AS card_title
              FROM checklist_items ci
              JOIN checklists ch ON ci.checklist_id = ch.id
              JOIN cards c       ON ch.card_id = c.id

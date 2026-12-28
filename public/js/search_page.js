@@ -2,11 +2,12 @@
  * BravoCollab - Dedicated search page
  *
  * Live-updates results as the user types (debounced), groups by source kind
- * (Card title, Description, Checklist item, Comment) and highlights every
+ * (card title, description, task, checklist item, comment, file) and highlights every
  * occurrence of the query inside snippets. Submitting the form also pushes
  * ?q=… into the URL so results are shareable / deep-linkable.
  */
-(function () {
+// app.js loads in the footer, after this file, so wait for it.
+document.addEventListener('DOMContentLoaded', () => {
     const page = document.getElementById('searchPage');
     if (!page) return;
 
@@ -32,18 +33,20 @@
     const KIND_TITLE = {
         title:       'Card titles',
         description: 'Card descriptions',
+        task:        'Tasks',
         checklist:   'Checklist items',
         comment:     'Comments',
+        file:        'Files',
     };
 
     const renderGroup = (kind, rows, q) => {
         if (!rows.length) return '';
         const html = rows.map(r => {
-            const url = `index.php?page=board&id=${r.board_id}&card=${r.card_id}`;
+            const url = `index.php?page=board&id=${r.board_id}&card=${r.card_id}${r.task_id ? `&task=${r.task_id}` : ''}`;
             const author = r.author_name ? ` &middot; <em>${esc(r.author_name)}</em>` : '';
             return `
                 <a class="search-result" href="${url}">
-                    <div class="search-result-title">${esc(r.card_title)}</div>
+                    <div class="search-result-title">${esc(r.card_title)}${r.task_title ? ` &rsaquo; ${esc(r.task_title)}` : ''}</div>
                     <div class="search-result-snippet">${highlight(r.snippet, q)}</div>
                     <div class="search-result-meta">${esc(r.board_title || '')}${author}</div>
                 </a>
@@ -71,12 +74,12 @@
             return;
         }
 
-        const grouped = { title: [], description: [], checklist: [], comment: [] };
+        const grouped = { title: [], description: [], task: [], checklist: [], comment: [], file: [] };
         results.forEach(r => {
             if (grouped[r.kind]) grouped[r.kind].push(r);
         });
 
-        const html = ['title', 'description', 'checklist', 'comment']
+        const html = Object.keys(grouped)
             .map(k => renderGroup(k, grouped[k], q))
             .join('');
 
@@ -128,4 +131,4 @@
     } else {
         render({ query: initial, results: [] });
     }
-})();
+});

@@ -151,6 +151,11 @@ const Notifications = {
         const actor = App.escapeHtml(data.actor_name || 'Someone');
         const card = App.escapeHtml(data.card_title || 'a card');
         const board = App.escapeHtml(data.board_title || 'a board');
+        const item = App.escapeHtml(data.item_content || '');
+        // Task events name the task, with its card in brackets.
+        const place = data.task_title
+            ? `<strong>${App.escapeHtml(data.task_title)}</strong> (${card})`
+            : `<strong>${card}</strong>`;
 
         switch (type) {
             case 'card_assigned':
@@ -158,54 +163,43 @@ const Notifications = {
             case 'card_unassigned':
                 return `<strong>${actor}</strong> removed you from <strong>${card}</strong>`;
             case 'comment_added':
-                return `<strong>${actor}</strong> commented on <strong>${card}</strong>`;
+                return `<strong>${actor}</strong> commented on ${place}`;
             case 'comment_mention':
-                return `<strong>${actor}</strong> mentioned you in <strong>${card}</strong>`;
+                return `<strong>${actor}</strong> mentioned you in ${place}`;
             case 'comment_reply':
-                return `<strong>${actor}</strong> replied to your comment on <strong>${card}</strong>`;
+                return `<strong>${actor}</strong> replied to your comment on ${place}`;
             case 'card_completed':
                 return `<strong>${actor}</strong> marked <strong>${card}</strong> as done`;
-            case 'item_completed': {
-                const item = App.escapeHtml(data.item_content || '');
-                return item
-                    ? `<strong>${actor}</strong> checked off <em>${item}</em> on <strong>${card}</strong>`
-                    : `<strong>${actor}</strong> checked off a task on <strong>${card}</strong>`;
-            }
+            case 'item_completed':
+                return `<strong>${actor}</strong> checked off ${item ? `<em>${item}</em>` : 'an item'} on ${place}`;
             case 'whats_next': {
                 const c = parseInt(data.cards_total || 0);
                 const i = parseInt(data.items_total || 0);
                 return `What's next today — ${c} card${c===1?'':'s'} and ${i} task${i===1?'':'s'}`;
             }
             case 'due_soon':
-                return `<strong>${card}</strong> is due soon`;
+                return `${place} is due soon`;
             case 'due_overdue':
-                return `<strong>${card}</strong> is overdue`;
+                return `${place} is overdue`;
             case 'due_changed': {
+                const what = (item ? `<em>${item}</em> on ` : '') + place;
                 if (!data.new_due) {
-                    return `<strong>${actor}</strong> removed the due date from <strong>${card}</strong>`;
+                    return `<strong>${actor}</strong> removed the due date from ${what}`;
                 }
                 const verb = data.old_due ? 'changed' : 'set';
                 const formatted = this.formatDueDateForText(data.new_due);
-                return `<strong>${actor}</strong> ${verb} the due date on <strong>${card}</strong> to <strong>${App.escapeHtml(formatted)}</strong>`;
+                return `<strong>${actor}</strong> ${verb} the due date of ${what} to <strong>${App.escapeHtml(formatted)}</strong>`;
             }
-            case 'task_assigned': {
-                const task = App.escapeHtml(data.task_title || '');
-                return task
-                    ? `<strong>${actor}</strong> assigned you to task <em>${task}</em> on <strong>${card}</strong>`
-                    : `<strong>${actor}</strong> assigned you to a task on <strong>${card}</strong>`;
-            }
-            case 'task_accepted': {
-                const task = App.escapeHtml(data.task_title || '');
-                return task
-                    ? `<strong>${actor}</strong> accepted task <em>${task}</em> on <strong>${card}</strong>`
-                    : `<strong>${actor}</strong> accepted a task on <strong>${card}</strong>`;
-            }
-            case 'checklist_accepted': {
-                const item = App.escapeHtml(data.item_content || '');
-                return item
-                    ? `<strong>${actor}</strong> accepted item <em>${item}</em> on <strong>${card}</strong>`
-                    : `<strong>${actor}</strong> accepted an item on <strong>${card}</strong>`;
-            }
+            case 'task_created':
+                return `<strong>${actor}</strong> added task ${place}`;
+            case 'task_assigned':
+                return `<strong>${actor}</strong> assigned you to task ${place}`;
+            case 'task_accepted':
+                return `<strong>${actor}</strong> accepted task ${place}`;
+            case 'task_completed':
+                return `<strong>${actor}</strong> marked task ${place} as done`;
+            case 'checklist_accepted':
+                return `<strong>${actor}</strong> accepted ${item ? `item <em>${item}</em>` : 'an item'} on ${place}`;
             case 'board_invited':
                 return `<strong>${actor}</strong> added you to <strong>${board}</strong>`;
             case 'video_ready':
@@ -238,6 +232,7 @@ const Notifications = {
             case 'due_overdue':
             case 'due_changed':
                 return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#EB5A46" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
+            case 'task_created':
             case 'task_assigned':
             case 'task_accepted':
             case 'checklist_accepted':
@@ -246,6 +241,7 @@ const Notifications = {
                 return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#F16820" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>';
             case 'card_completed':
             case 'item_completed':
+            case 'task_completed':
                 // Filled checkmark in a circle so completion notifications
                 // visually pop next to the comment / due-date icons.
                 return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#61BD4F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="8 12.5 11 15.5 16 9.5"/></svg>';

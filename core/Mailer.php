@@ -90,6 +90,53 @@ class Mailer
     }
 
     /**
+     * New comments on one card (or one of its tasks), with their full text.
+     * $place is the notification data shared by all of them (board/card/task);
+     * each comment: ['type', 'author', 'at', 'body', 'files' => [names]].
+     */
+    public static function sendCommentEmail(string $toEmail, string $displayName, array $place, array $comments): bool
+    {
+        $config  = require __DIR__ . '/../config/config.php';
+        $appName = $config['app_name'];
+        $url     = htmlspecialchars(self::notificationUrl($config['base_url'], $place), ENT_QUOTES);
+        $count   = count($comments);
+
+        $where   = empty($place['task_title']) ? $place['card_title'] : "{$place['task_title']} ({$place['card_title']})";
+        $subject = $count === 1
+            ? self::notificationTitle($comments[0]['type'], ['actor_name' => $comments[0]['author']] + $place)
+            : "{$count} new comments on {$where}";
+
+        $html = '';
+        foreach ($comments as $c) {
+            $note = ['comment_mention' => ' mentioned you', 'comment_reply' => ' replied to you'][$c['type']] ?? '';
+            try { $at = (new DateTime($c['at']))->format('M j, H:i'); } catch (Throwable $e) { $at = ''; }
+            $html .= '<div style="margin:0 0 14px;padding:12px 14px;border:1px solid #dfe1e6;border-radius:6px;">'
+                   . '<div style="font-size:13px;color:#5e6c84;margin-bottom:6px;"><strong style="color:#172b4d;">'
+                   . htmlspecialchars($c['author'], ENT_QUOTES) . '</strong>' . $note . ' &middot; ' . $at . '</div>'
+                   . '<div style="color:#172b4d;font-size:14px;line-height:1.5;word-break:break-word;">'
+                   . nl2br(htmlspecialchars($c['body'], ENT_QUOTES)) . '</div>';
+            if (!empty($c['files'])) {
+                $html .= '<div style="font-size:12px;color:#5e6c84;margin-top:8px;">&#128206; '
+                       . htmlspecialchars(implode(', ', $c['files']), ENT_QUOTES) . '</div>';
+            }
+            $html .= '</div>';
+        }
+
+        $body = self::buildHtml(
+            $appName,
+            htmlspecialchars($where, ENT_QUOTES),
+            '<p>Hi ' . htmlspecialchars($displayName, ENT_QUOTES) . ',</p>'
+            . '<p>' . ($count === 1 ? 'There is a new comment:' : "There are {$count} new comments:") . '</p>'
+            . $html
+            . '<p style="text-align:center;margin:24px 0 8px;"><a href="' . $url . '" style="background-color:#0079BF;color:#fff;'
+            . 'padding:10px 28px;text-decoration:none;border-radius:4px;font-weight:bold;display:inline-block;">Open and reply</a></p>'
+            . '<p style="color:#999;font-size:12px;text-align:center;">Email notifications can be turned off in Settings.</p>'
+        );
+
+        return self::send($toEmail, "{$subject} — {$appName}", $body);
+    }
+
+    /**
      * Build the "what's next" sections for $userId across the 8-day window
      * starting from $cetNow's date in CET. Returns a list of:
      *   ['label' => 'Today, Apr 26', 'cards' => [...], 'items' => [...]]
@@ -136,7 +183,7 @@ class Mailer
         // Same shape for checklist items: assigned-to-me OR sitting on a
         // card in my personal board.
         $itemsStmt = $db->prepare(
-            'SELECT DISTINCT ci.id, ci.content, ci.due_date, ch.card_id,
+            'SELECT DISTINCT ci.id, ci.content, ci.due_date, ch.card_id, ch.task_id,
                     c.title AS card_title, l.board_id, b.title AS board_title
              FROM checklist_items ci
              JOIN checklists ch ON ci.checklist_id = ch.id
@@ -148,7 +195,7 @@ class Mailer
                AND ci.is_checked = 0
                AND c.is_archived = 0
                AND b.is_archived = 0
-               AND ci.due_date BETWEEN :start AND :end
+               AND DATE(ci.due_date) BETWEEN :start AND :end
              ORDER BY ci.due_date ASC'
         );
         $itemsStmt->execute([
@@ -156,6 +203,12 @@ class Mailer
             'start' => $window[0], 'end' => $window[7],
         ]);
         $items = $itemsStmt->fetchAll();
+
+        // Tasks and sub-tasks join the item rows: same fields, plus kind and
+        // task_id so the links open the task itself.
+        $items = self::mergeByDue($items, self::dueTasksForUser(
+            $db, $userId, 'DATE(t.due_date) BETWEEN :start AND :end', ['start' => $window[0], 'end' => $window[7]]
+        ));
 
         // Overdue: cards / items whose due_date is strictly before today
         // (CET) and that aren't completed or archived. Same user-relationship
@@ -189,7 +242,7 @@ class Mailer
         $overdueCards = $overdueCardsStmt->fetchAll();
 
         $overdueItemsStmt = $db->prepare(
-            'SELECT DISTINCT ci.id, ci.content, ci.due_date, ch.card_id,
+            'SELECT DISTINCT ci.id, ci.content, ci.due_date, ch.card_id, ch.task_id,
                     c.title AS card_title, l.board_id, b.title AS board_title
              FROM checklist_items ci
              JOIN checklists ch ON ci.checklist_id = ch.id
@@ -207,7 +260,9 @@ class Mailer
         $overdueItemsStmt->execute([
             'uid_a' => $userId, 'uid_p' => $userId, 'today' => $today,
         ]);
-        $overdueItems = $overdueItemsStmt->fetchAll();
+        $overdueItems = self::mergeByDue($overdueItemsStmt->fetchAll(), self::dueTasksForUser(
+            $db, $userId, 'DATE(t.due_date) < :today', ['today' => $today]
+        ));
 
         $sections = [];
         if (!empty($overdueCards) || !empty($overdueItems)) {
@@ -247,11 +302,44 @@ class Mailer
     }
 
     /**
+     * Open tasks / sub-tasks with a due date that are assigned to the user or
+     * sit in their personal board, in the row shape of checklist items.
+     */
+    private static function dueTasksForUser(PDO $db, int $userId, string $when, array $params): array
+    {
+        $stmt = $db->prepare(
+            "SELECT DISTINCT t.id, t.id AS task_id, 'task' AS kind, t.due_date, t.card_id,
+                    CASE WHEN p.id IS NULL THEN t.title ELSE CONCAT(p.title, ' › ', t.title) END AS content,
+                    c.title AS card_title, l.board_id, b.title AS board_title
+             FROM tasks t
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             JOIN cards c ON t.card_id = c.id
+             JOIN lists l ON c.list_id = l.id
+             JOIN boards b ON b.id = l.board_id
+             LEFT JOIN task_assignments ta ON ta.task_id = t.id AND ta.user_id = :uid_a
+             WHERE (ta.user_id IS NOT NULL OR (b.is_personal = 1 AND b.created_by = :uid_p))
+               AND t.is_complete = 0
+               AND c.is_archived = 0
+               AND b.is_archived = 0
+               AND {$when}"
+        );
+        $stmt->execute($params + ['uid_a' => $userId, 'uid_p' => $userId]);
+        return $stmt->fetchAll();
+    }
+
+    private static function mergeByDue(array $a, array $b): array
+    {
+        $all = array_merge($a, $b);
+        usort($all, fn($x, $y) => strcmp((string) $x['due_date'], (string) $y['due_date']));
+        return $all;
+    }
+
+    /**
      * Daily "what's next" overview. $sections is a list of:
      *   ['label' => 'Today, Apr 26', 'cards' => [...], 'items' => [...]]
      * Each card row carries id, title, due_date, board_id, board_title.
-     * Each item row carries id, content, due_date, card_id, card_title,
-     * board_id, board_title.
+     * Each item row (checklist item, or task when kind = 'task') carries id,
+     * content, due_date, card_id, task_id, card_title, board_id, board_title.
      */
     public static function sendWhatsNext(string $toEmail, string $displayName, array $sections): bool
     {
@@ -311,7 +399,9 @@ class Mailer
 
             foreach ($sec['items'] as $it) {
                 $url = $baseUrl . '/index.php?page=board&id=' . (int) $it['board_id']
-                     . '&card=' . (int) $it['card_id'];
+                     . '&card=' . (int) $it['card_id']
+                     . (!empty($it['task_id']) ? '&task=' . (int) $it['task_id'] : '');
+                $glyph      = ($it['kind'] ?? '') === 'task' ? '&#9635;' : '&#9745;';
                 $content    = htmlspecialchars($it['content'], ENT_QUOTES);
                 $cardTitle  = htmlspecialchars($it['card_title'], ENT_QUOTES);
                 $boardTitle = htmlspecialchars($it['board_title'], ENT_QUOTES);
@@ -322,9 +412,9 @@ class Mailer
                         $dateSuffix = ' &middot; was due ' . htmlspecialchars($d->format('M j'), ENT_QUOTES);
                     } catch (Throwable $e) { /* skip */ }
                 }
-                // List-style:none + inline checkbox glyph distinguishes tasks from cards.
+                // List-style:none + inline glyph distinguishes items and tasks from cards.
                 $rows .= '<li style="margin:8px 0;line-height:1.45;list-style:none;">'
-                       . '<span style="color:#5e6c84;margin-right:6px;font-size:14px;" aria-hidden="true">&#9745;</span>'
+                       . '<span style="color:#5e6c84;margin-right:6px;font-size:14px;" aria-hidden="true">' . $glyph . '</span>'
                        . '<a href="' . htmlspecialchars($url, ENT_QUOTES) . '" '
                        .   'style="color:#026AA7;text-decoration:none;">'
                        .   $content
@@ -359,62 +449,57 @@ class Mailer
         return ['subject' => $subject, 'body' => $body];
     }
 
+    /**
+     * Where the event happened, as HTML: the task with its card in brackets
+     * for task events, otherwise just the card.
+     */
+    private static function notificationPlace(array $data): string
+    {
+        $card = htmlspecialchars($data['card_title'] ?? 'a card', ENT_QUOTES);
+        if (empty($data['task_title'])) return "<strong>{$card}</strong>";
+        return '<strong>' . htmlspecialchars((string) $data['task_title'], ENT_QUOTES) . "</strong> ({$card})";
+    }
+
     private static function notificationText(string $type, array $data): string
     {
         $actor = htmlspecialchars($data['actor_name'] ?? 'Someone', ENT_QUOTES);
         $card  = htmlspecialchars($data['card_title'] ?? 'a card', ENT_QUOTES);
         $board = htmlspecialchars($data['board_title'] ?? 'a board', ENT_QUOTES);
+        $item  = htmlspecialchars((string) ($data['item_content'] ?? ''), ENT_QUOTES);
+        $place = self::notificationPlace($data);
 
         $line = '';
         switch ($type) {
             case 'card_assigned':   $line = "<strong>{$actor}</strong> assigned you to <strong>{$card}</strong>"; break;
             case 'card_unassigned': $line = "<strong>{$actor}</strong> removed you from <strong>{$card}</strong>"; break;
-            case 'comment_added':   $line = "<strong>{$actor}</strong> commented on <strong>{$card}</strong>"; break;
-            case 'comment_mention': $line = "<strong>{$actor}</strong> mentioned you in <strong>{$card}</strong>"; break;
-            case 'comment_reply':   $line = "<strong>{$actor}</strong> replied to your comment on <strong>{$card}</strong>"; break;
+            case 'comment_added':   $line = "<strong>{$actor}</strong> commented on {$place}"; break;
+            case 'comment_mention': $line = "<strong>{$actor}</strong> mentioned you in {$place}"; break;
+            case 'comment_reply':   $line = "<strong>{$actor}</strong> replied to your comment on {$place}"; break;
             case 'card_completed':  $line = "<strong>{$actor}</strong> marked <strong>{$card}</strong> as done"; break;
-            case 'item_completed': {
-                $itemContent = htmlspecialchars((string) ($data['item_content'] ?? ''), ENT_QUOTES);
-                $line = "<strong>{$actor}</strong> checked off "
-                      . ($itemContent !== '' ? "<em>{$itemContent}</em> on " : '')
-                      . "<strong>{$card}</strong>";
+            case 'item_completed':
+                $line = "<strong>{$actor}</strong> checked off " . ($item !== '' ? "<em>{$item}</em> on " : '') . $place;
                 break;
-            }
-            case 'due_soon':        $line = "<strong>{$card}</strong> is due soon"; break;
-            case 'due_overdue':     $line = "<strong>{$card}</strong> is overdue"; break;
+            case 'due_soon':        $line = "{$place} is due soon"; break;
+            case 'due_overdue':     $line = "{$place} is overdue"; break;
             case 'due_changed': {
                 $newDue = $data['new_due'] ?? null;
-                $oldDue = $data['old_due'] ?? null;
+                $what   = ($item !== '' ? "<em>{$item}</em> on " : '') . $place;
                 if ($newDue === null) {
-                    $line = "<strong>{$actor}</strong> removed the due date from <strong>{$card}</strong>";
+                    $line = "<strong>{$actor}</strong> removed the due date from {$what}";
                 } else {
-                    $formatted = self::formatDueForEmail($newDue);
-                    $verb = $oldDue ? 'changed' : 'set';
-                    $line = "<strong>{$actor}</strong> {$verb} the due date on <strong>{$card}</strong> to <strong>{$formatted}</strong>";
+                    $verb = !empty($data['old_due']) ? 'changed' : 'set';
+                    $line = "<strong>{$actor}</strong> {$verb} the due date of {$what} to <strong>"
+                          . self::formatDueForEmail($newDue) . '</strong>';
                 }
                 break;
             }
-            case 'task_assigned': {
-                $taskTitle = htmlspecialchars((string) ($data['task_title'] ?? ''), ENT_QUOTES);
-                $line = "<strong>{$actor}</strong> assigned you to task "
-                      . ($taskTitle !== '' ? "<em>{$taskTitle}</em> on " : '')
-                      . "<strong>{$card}</strong>";
+            case 'task_created':    $line = "<strong>{$actor}</strong> added task {$place}"; break;
+            case 'task_assigned':   $line = "<strong>{$actor}</strong> assigned you to task {$place}"; break;
+            case 'task_accepted':   $line = "<strong>{$actor}</strong> accepted task {$place}"; break;
+            case 'task_completed':  $line = "<strong>{$actor}</strong> marked task {$place} as done"; break;
+            case 'checklist_accepted':
+                $line = "<strong>{$actor}</strong> accepted checklist item " . ($item !== '' ? "<em>{$item}</em> on " : 'on ') . $place;
                 break;
-            }
-            case 'task_accepted': {
-                $taskTitle = htmlspecialchars((string) ($data['task_title'] ?? ''), ENT_QUOTES);
-                $line = "<strong>{$actor}</strong> accepted task "
-                      . ($taskTitle !== '' ? "<em>{$taskTitle}</em> on " : '')
-                      . "<strong>{$card}</strong>";
-                break;
-            }
-            case 'checklist_accepted': {
-                $itemContent = htmlspecialchars((string) ($data['item_content'] ?? ''), ENT_QUOTES);
-                $line = "<strong>{$actor}</strong> accepted checklist item "
-                      . ($itemContent !== '' ? "<em>{$itemContent}</em> on " : '')
-                      . "<strong>{$card}</strong>";
-                break;
-            }
             case 'board_invited':   $line = "<strong>{$actor}</strong> added you to <strong>{$board}</strong>"; break;
             case 'video_ready':     $line = "<strong>{$actor}</strong> added an infographic video to <strong>{$card}</strong>"; break;
             default:                $line = "You have a new notification"; break;
@@ -460,31 +545,40 @@ class Mailer
     private static function notificationSubject(array $n, string $appName): string
     {
         $data = is_string($n['data']) ? json_decode($n['data'], true) : ($n['data'] ?? []);
-        $data = is_array($data) ? $data : [];
+        return self::notificationTitle($n['type'], is_array($data) ? $data : []) . " — {$appName}";
+    }
+
+    /** One plain-text line for a notification: email subject and push title. */
+    public static function notificationTitle(string $type, array $data): string
+    {
         $actor = $data['actor_name'] ?? 'Someone';
         $card  = $data['card_title'] ?? 'a card';
         $board = $data['board_title'] ?? 'a board';
-        switch ($n['type']) {
-            case 'card_assigned':   return "{$actor} assigned you to {$card} — {$appName}";
-            case 'card_unassigned': return "{$actor} removed you from {$card} — {$appName}";
-            case 'comment_added':   return "{$actor} commented on {$card} — {$appName}";
-            case 'comment_mention': return "{$actor} mentioned you in {$card} — {$appName}";
-            case 'comment_reply':   return "{$actor} replied to your comment on {$card} — {$appName}";
-            case 'card_completed':  return "{$actor} marked {$card} as done — {$appName}";
-            case 'item_completed':  return "{$actor} checked off a task on {$card} — {$appName}";
-            case 'due_soon':        return "{$card} is due soon — {$appName}";
-            case 'due_overdue':     return "{$card} is overdue — {$appName}";
-            case 'due_changed':     return "{$actor} changed the due date on {$card} — {$appName}";
-            case 'task_assigned':   return "{$actor} assigned you to a task on {$card} — {$appName}";
-            case 'task_accepted':   return "{$actor} accepted a task on {$card} — {$appName}";
-            case 'checklist_accepted': return "{$actor} accepted an item on {$card} — {$appName}";
-            case 'board_invited':   return "You were added to {$board} — {$appName}";
-            case 'video_ready':     return "{$actor} added an infographic video to {$card} — {$appName}";
-            default:                return "New notification — {$appName}";
+        $place = empty($data['task_title']) ? $card : "{$data['task_title']} ({$card})";
+        switch ($type) {
+            case 'card_assigned':   return "{$actor} assigned you to {$card}";
+            case 'card_unassigned': return "{$actor} removed you from {$card}";
+            case 'comment_added':   return "{$actor} commented on {$place}";
+            case 'comment_mention': return "{$actor} mentioned you in {$place}";
+            case 'comment_reply':   return "{$actor} replied to your comment on {$place}";
+            case 'card_completed':  return "{$actor} marked {$card} as done";
+            case 'item_completed':  return "{$actor} checked off an item on {$place}";
+            case 'due_soon':        return "{$place} is due soon";
+            case 'due_overdue':     return "{$place} is overdue";
+            case 'due_changed':     return "{$actor} changed the due date on {$place}";
+            case 'task_created':    return "{$actor} added task {$place}";
+            case 'task_assigned':   return "{$actor} assigned you to task {$place}";
+            case 'task_accepted':   return "{$actor} accepted task {$place}";
+            case 'task_completed':  return "{$actor} marked task {$place} as done";
+            case 'checklist_accepted': return "{$actor} accepted an item on {$place}";
+            case 'board_invited':   return "{$actor} added you to {$board}";
+            case 'video_ready':     return "{$actor} added an infographic video to {$card}";
+            case 'whats_next':      return "What's next today";
+            default:                return 'New notification';
         }
     }
 
-    private static function notificationUrl(string $baseUrl, array $data): string
+    public static function notificationUrl(string $baseUrl, array $data): string
     {
         $boardId = (int) ($data['board_id'] ?? 0);
         $cardId  = (int) ($data['card_id'] ?? 0);
