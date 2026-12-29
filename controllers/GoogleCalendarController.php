@@ -88,13 +88,11 @@ class GoogleCalendarController extends Controller
         $this->requireGet();
 
         if (!GoogleCalendar::isConnected(Auth::userId()) || GoogleCalendar::isExpired(Auth::userId())) {
-            $this->json(['calendars' => []]);
+            $this->json(['calendars' => [], 'can_list' => true, 'missing' => false]);
             return;
         }
         try {
-            $list = GoogleCalendar::calendars(Auth::userId());
-            // The user may have deleted the calendar in use in Google.
-            $this->json(['calendars' => $list, 'missing' => !in_array(true, array_column($list, 'in_use'), true)]);
+            $this->json(GoogleCalendar::calendars(Auth::userId()));
         } catch (Throwable $e) {
             $this->json(['error' => $e->getMessage()], 500);
         }

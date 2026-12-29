@@ -25,6 +25,8 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
                     Google integration isn't configured on this server. The
                     administrator needs to set <code>google_client_id</code>
                     and <code>google_client_secret</code> in <code>config.php</code>.
+                <?php elseif ($flashError === 'access_denied'): ?>
+                    You cancelled in Google, so nothing was changed.
                 <?php elseif ($flashError === 'missing_code'): ?>
                     Google didn't return an authorization code. Try again.
                 <?php else: ?>
@@ -78,7 +80,8 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
                 <h2>Your BravoCollab calendars</h2>
                 <p id="calCopiesMissing" hidden>
                     <strong>The calendar BravoCollab was using is no longer in your Google account.</strong>
-                    Choose one of these to continue. If there are none, disconnect and connect again.
+                    <span id="calCopiesChoose">Choose one of these to continue.</span>
+                    <span id="calCopiesNone"><a href="index.php?page=google_connect">Connect again</a> and we'll make a new one.</span>
                 </p>
                 <p id="calCopiesIntro">
                     Earlier connections each made a new calendar, so your Google account has
@@ -86,12 +89,17 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
                     You can choose which one.
                 </p>
                 <ul id="calCopiesList"></ul>
-                <p class="settings-fineprint">
+                <p class="settings-fineprint" id="calCopiesNote">
                     The calendar you choose is brought up to date, which removes entries for things that
                     no longer have a due date or are no longer yours. We don't change or delete the other
                     calendars. When you no longer need a copy, open it in Google and delete it there.
                 </p>
             </section>
+            <p class="settings-fineprint" id="calFind" hidden>
+                Do you see more than one BravoCollab calendar in Google?
+                <a href="index.php?page=google_connect&amp;find=1">Look for older copies</a>.
+                Google will ask for two permissions: tick both boxes, then click Continue.
+            </p>
         <?php else: ?>
             <div class="settings-status settings-status-off">
                 <strong>Not connected</strong>
@@ -100,9 +108,9 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
                 <a href="index.php?page=google_connect" class="btn btn-primary">Connect Google Calendar</a>
             </div>
             <p class="settings-fineprint">
-                You'll be sent to Google to authorize. We only ask for permission
-                to manage calendars in your account — we create one called
-                "BravoCollab" and never touch any other calendar.
+                Google will ask you to allow BravoCollab to make its own calendar.
+                We can't see or change your other calendars.
+                <a href="index.php?page=privacy">Privacy</a>
             </p>
         <?php endif; ?>
     </div>
@@ -158,12 +166,22 @@ document.getElementById('disconnectBtn')?.addEventListener('click', async (e) =>
 document.addEventListener('DOMContentLoaded', async () => {
     const section = document.getElementById('calCopies');
     if (!section) return;
-    let calendars, missing;
+    let calendars, missing, can_list;
     try {
-        ({ calendars, missing } = await App.api('google_calendar.calendars', {}, 'GET'));
+        ({ calendars, missing, can_list } = await App.api('google_calendar.calendars', {}, 'GET'));
     } catch (e) { return; }
+    const find = document.getElementById('calFind');
+    find.hidden = can_list;
+    find.querySelector('a').addEventListener('click', () => sessionStorage.setItem('calFind', '1'));
+    if (can_list && sessionStorage.getItem('calFind')) {
+        sessionStorage.removeItem('calFind');
+        if (calendars.length < 2) App.showToast('No other BravoCollab calendars found', 'success');
+    }
     if (calendars.length < 2 && !missing) return;
     document.getElementById('calCopiesMissing').hidden = !missing;
+    document.getElementById('calCopiesChoose').hidden = !calendars.length;
+    document.getElementById('calCopiesNone').hidden = !!calendars.length;
+    document.getElementById('calCopiesNote').hidden = !calendars.length;
     document.getElementById('calCopiesIntro').hidden = calendars.length < 2;
 
     const day = (v) => v ? new Date(v).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';

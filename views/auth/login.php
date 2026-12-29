@@ -34,6 +34,11 @@
             <p style="text-align:center;margin-top:16px;font-size:13px;">
                 <a href="index.php?page=forgot_password" style="color:var(--color-text-light);">Forgot your password?</a>
             </p>
+            <p style="text-align:center;margin-top:20px;font-size:13px;color:var(--color-text-light);">
+                BravoCollab is the task board of the movement Bravo!<br>
+                <a href="index.php?page=about" style="color:inherit;">About</a> ·
+                <a href="index.php?page=privacy" style="color:inherit;">Privacy</a>
+            </p>
         </div>
     </div>
     <script>

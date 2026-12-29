@@ -455,6 +455,15 @@ CREATE TABLE IF NOT EXISTS `google_calendar_accounts` (
     FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- A calendar that stayed in Google when the user disconnected, so the next
+-- connection can go on in it.
+CREATE TABLE IF NOT EXISTS `google_calendar_left` (
+    `user_id`     INT UNSIGNED PRIMARY KEY,
+    `calendar_id` VARCHAR(255) NOT NULL,
+    `left_at`     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Maps each (user, BravoCollab entity) pair to its Google event id so
 -- subsequent syncs can update or delete the right event. UNIQUE prevents
 -- duplicate events for the same entity.

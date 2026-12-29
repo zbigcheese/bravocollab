@@ -24,7 +24,11 @@ class GoogleCalendar
     private const TOKEN_URL   = 'https://oauth2.googleapis.com/token';
     private const REVOKE_URL  = 'https://oauth2.googleapis.com/revoke';
     private const API_BASE    = 'https://www.googleapis.com/calendar/v3';
-    private const SCOPE       = 'https://www.googleapis.com/auth/calendar';
+    // Only the calendars BravoCollab makes itself. Google counts this as a
+    // non-sensitive permission: no "unverified app" warning, no user limit.
+    private const SCOPE       = 'https://www.googleapis.com/auth/calendar.app.created';
+    // The list of the user's calendars, asked for only to find older copies.
+    private const SCOPE_LIST  = 'https://www.googleapis.com/auth/calendar.calendarlist.readonly';
     private const CAL_NAME    = 'BravoCollab';
     private const CAL_ABOUT   = 'Cards and tasks assigned to you in BravoCollab.';
 
@@ -57,6 +61,17 @@ class GoogleCalendar
                 `synced_at`       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 UNIQUE KEY `uk_user_entity` (`user_id`, `entity_type`, `entity_id`),
                 INDEX `idx_user` (`user_id`),
+                FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        // A calendar that stayed in Google when the user disconnected, so the
+        // next connection can go on in it.
+        $db->exec(
+            "CREATE TABLE IF NOT EXISTS `google_calendar_left` (
+                `user_id`     INT UNSIGNED PRIMARY KEY,
+                `calendar_id` VARCHAR(255) NOT NULL,
+                `left_at`     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
         );
@@ -128,8 +143,12 @@ class GoogleCalendar
     /**
      * Build the Google OAuth consent URL. State is HMAC-bound to the user
      * so the callback can verify the round-trip wasn't tampered with.
+     *
+     * With one permission Google shows a plain "Allow". With two it shows empty
+     * checkboxes that are easy to miss, so the second one is only requested
+     * ($findCopies) when the user wants to look for older calendars.
      */
-    public static function authorizationUrl(int $userId): string
+    public static function authorizationUrl(int $userId, bool $findCopies = false): string
     {
         $config = self::config();
         $state = self::makeState($userId);
@@ -137,7 +156,7 @@ class GoogleCalendar
             'client_id'     => $config['google_client_id'],
             'redirect_uri'  => self::redirectUri(),
             'response_type' => 'code',
-            'scope'         => self::SCOPE,
+            'scope'         => self::SCOPE . ($findCopies ? ' ' . self::SCOPE_LIST : ''),
             'access_type'   => 'offline',
             'prompt'        => 'consent', // always re-issue refresh_token
             'state'         => $state,
@@ -179,36 +198,23 @@ class GoogleCalendar
             throw new RuntimeException('Token exchange failed: ' . json_encode($tokenRes));
         }
 
+        $granted = explode(' ', $tokenRes['scope'] ?? '');
+        if (!in_array(self::SCOPE, $granted, true)) {
+            throw new RuntimeException('Google says the permission to make a calendar was not given. Connect again and tick every box Google shows.');
+        }
+
         $accessToken  = $tokenRes['access_token'];
         $refreshToken = $tokenRes['refresh_token'];
         $expiresIn    = (int) ($tokenRes['expires_in'] ?? 3600);
         $expiresAt    = date('Y-m-d H:i:s', time() + $expiresIn - 60);
 
-        $previous   = self::getAccount($userId);
-        $calendarId = $previous ? self::reusableCalendarId($accessToken, $previous['calendar_id']) : null;
-        // Events to link to cards and tasks again; null = our links are still right.
-        $events     = null;
-
-        if ($calendarId === null) {
-            // Not one the user has hidden: they wouldn't see their cards in it.
-            $left = array_filter(self::ownCalendars($userId, $accessToken), static fn($c) => !$c['hidden']);
-            usort($left, static fn($a, $b) => strcmp($b['updated'], $a['updated']));
-            if ($left) {
-                $calendarId = $left[0]['id'];
-                $events     = $left[0]['events'];
-            } else {
-                // Create the dedicated calendar so we never touch the user's primary.
-                $calRes = self::apiCallRaw($accessToken, 'POST', '/calendars', [
-                    'summary' => self::CAL_NAME,
-                    'timeZone' => 'Europe/Belgrade',
-                    'description' => self::CAL_ABOUT,
-                ]);
-                if (empty($calRes['id'])) {
-                    throw new RuntimeException('Calendar creation failed: ' . json_encode($calRes));
-                }
-                $calendarId = $calRes['id'];
-                $events     = [];
-            }
+        $previous = self::getAccount($userId);
+        if ($previous && self::isUsable($accessToken, $previous['calendar_id'])) {
+            $calendarId = $previous['calendar_id'];
+            $events     = null; // our links to its events are still right
+        } else {
+            [$calendarId, $events] = self::earlierCalendar($userId, $accessToken, in_array(self::SCOPE_LIST, $granted, true))
+                ?? [self::createCalendar($accessToken), []];
         }
 
         self::locked($userId, static function () use ($userId, $accessToken, $refreshToken, $expiresAt, $calendarId, $events) {
@@ -222,6 +228,7 @@ class GoogleCalendar
                 'exp' => $expiresAt, 'cid' => $calendarId,
             ]);
             if ($events !== null) self::linkEvents($userId, $events);
+            Database::get()->prepare('DELETE FROM google_calendar_left WHERE user_id = :uid')->execute(['uid' => $userId]);
         });
 
         // Initial bulk push so the user sees their data immediately rather
@@ -232,19 +239,56 @@ class GoogleCalendar
     }
 
     /**
-     * The calendar from an earlier connection, if this Google account still
-     * owns it. Null when it was deleted, or when the user has now signed in
-     * with a different Google account.
+     * Whether this Google account still has the calendar. False when the user
+     * deleted it, or has now signed in with a different Google account.
      */
-    private static function reusableCalendarId(string $accessToken, string $calendarId): ?string
+    private static function isUsable(string $accessToken, string $calendarId): bool
     {
         try {
-            $entry = self::apiCallRaw($accessToken, 'GET', '/users/me/calendarList/' . rawurlencode($calendarId));
+            $res = self::apiCallRaw($accessToken, 'GET', '/calendars/' . rawurlencode($calendarId) . '/events?maxResults=1&fields=accessRole');
         } catch (RuntimeException $e) {
-            if (in_array($e->getCode(), [403, 404, 410], true)) return null;
+            if (in_array($e->getCode(), [403, 404, 410], true)) return false;
             throw $e;
         }
-        return ($entry['accessRole'] ?? '') === 'owner' && empty($entry['deleted']) ? $calendarId : null;
+        return ($res['accessRole'] ?? '') === 'owner';
+    }
+
+    /**
+     * A calendar of ours that an earlier connection left in this Google
+     * account, with its events: the one we remember from disconnecting or, if
+     * we may see the list, the newest one there.
+     *
+     * @return array{0:string,1:array}|null
+     */
+    private static function earlierCalendar(int $userId, string $accessToken, bool $mayList): ?array
+    {
+        $stmt = Database::get()->prepare(
+            'SELECT calendar_id FROM google_calendar_left
+             WHERE user_id = :uid AND calendar_id NOT IN (SELECT calendar_id FROM google_calendar_accounts WHERE user_id <> :uid2)'
+        );
+        $stmt->execute(['uid' => $userId, 'uid2' => $userId]);
+        $id = $stmt->fetchColumn();
+        if ($id && self::isUsable($accessToken, $id)) return [$id, self::readCalendar($accessToken, $id)['events']];
+        if (!$mayList) return null;
+
+        // Not one the user has hidden: they wouldn't see their cards in it.
+        $left = array_filter(self::ownCalendars($userId, $accessToken), static fn($c) => !$c['hidden']);
+        usort($left, static fn($a, $b) => strcmp($b['updated'], $a['updated']));
+        return $left ? [$left[0]['id'], $left[0]['events']] : null;
+    }
+
+    /** Create the dedicated calendar so we never touch the user's primary. */
+    private static function createCalendar(string $accessToken): string
+    {
+        $res = self::apiCallRaw($accessToken, 'POST', '/calendars', [
+            'summary'     => self::CAL_NAME,
+            'timeZone'    => 'Europe/Belgrade',
+            'description' => self::CAL_ABOUT,
+        ]);
+        if (empty($res['id'])) {
+            throw new RuntimeException('Calendar creation failed: ' . json_encode($res));
+        }
+        return $res['id'];
     }
 
     /**
@@ -270,7 +314,14 @@ class GoogleCalendar
                 $ours = $c['id'] === $currentId
                     || (($c['summary'] ?? '') === self::CAL_NAME && ($c['description'] ?? '') === self::CAL_ABOUT);
                 if (!$ours || !empty($c['deleted']) || in_array($c['id'], $taken, true)) continue;
-                $out[] = ['id' => $c['id'], 'color' => $c['backgroundColor'] ?? '', 'hidden' => !empty($c['hidden'])] + self::readCalendar($accessToken, $c['id']);
+                try {
+                    $content = self::readCalendar($accessToken, $c['id']);
+                } catch (RuntimeException $e) {
+                    // Looks like ours, but BravoCollab didn't make it.
+                    if (in_array($e->getCode(), [403, 404, 410], true)) continue;
+                    throw $e;
+                }
+                $out[] = ['id' => $c['id'], 'color' => $c['backgroundColor'] ?? '', 'hidden' => !empty($c['hidden'])] + $content;
             }
             $page = $res['nextPageToken'] ?? null;
         } while ($page);
@@ -348,12 +399,23 @@ class GoogleCalendar
         }
     }
 
-    /** The user's BravoCollab calendars for the settings page, the one in use first. */
+    /**
+     * The user's BravoCollab calendars for the settings page, the one in use
+     * first. can_list is false when the user hasn't let us see the list;
+     * missing is true when the calendar in use was deleted in Google.
+     *
+     * @return array{calendars:array,can_list:bool,missing:bool}
+     */
     public static function calendars(int $userId): array
     {
         $token   = self::validAccessToken($userId);
         $current = self::getAccount($userId)['calendar_id'];
-        $list    = self::ownCalendars($userId, $token, $current);
+        try {
+            $list = self::ownCalendars($userId, $token, $current);
+        } catch (RuntimeException $e) {
+            if ($e->getCode() !== 403 || stripos($e->getMessage(), 'insufficient') === false) throw $e;
+            return ['calendars' => [], 'can_list' => false, 'missing' => !self::isUsable($token, $current)];
+        }
         usort($list, static fn($a, $b) => [$b['id'] === $current, $b['updated']] <=> [$a['id'] === $current, $a['updated']]);
 
         $inUse = [];
@@ -379,7 +441,7 @@ class GoogleCalendar
                 'url'       => 'https://calendar.google.com/calendar/r/settings/calendar/' . rtrim(base64_encode($cal['id']), '='),
             ];
         }
-        return $out;
+        return ['calendars' => $out, 'can_list' => true, 'missing' => !in_array(true, array_column($out, 'in_use'), true)];
     }
 
     /**
@@ -456,6 +518,10 @@ class GoogleCalendar
         } catch (Throwable $e) { /* best-effort */ }
 
         $db = Database::get();
+        if (!$calendarRemoved) {
+            $db->prepare('REPLACE INTO google_calendar_left (user_id, calendar_id) VALUES (:uid, :cid)')
+               ->execute(['uid' => $userId, 'cid' => $account['calendar_id']]);
+        }
         $db->prepare('DELETE FROM google_calendar_events WHERE user_id = :uid')
            ->execute(['uid' => $userId]);
         $db->prepare('DELETE FROM google_calendar_accounts WHERE user_id = :uid')

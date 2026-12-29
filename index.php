@@ -19,7 +19,7 @@ Auth::init();
 $page = $_GET['page'] ?? '';
 
 // Public pages (no auth required)
-$publicPages = ['login', 'register', 'forgot_password', 'reset_password'];
+$publicPages = ['login', 'register', 'forgot_password', 'reset_password', 'about', 'privacy'];
 
 // Validate a `next` URL: must be a relative `index.php?...` path
 // (prevents open-redirect to external domains).
@@ -84,6 +84,8 @@ $pageMap = [
     'register'          => 'auth/register.php',
     'forgot_password'   => 'auth/forgot_password.php',
     'reset_password'    => 'auth/reset_password.php',
+    'about'             => 'public/about.php',
+    'privacy'           => 'public/privacy.php',
     'dashboard'         => 'dashboard/index.php',
     'board'             => 'board/view.php',
     'admin_users'         => 'admin/users.php',

@@ -10,5 +10,5 @@ if (!GoogleCalendar::isConfigured()) {
     exit;
 }
 
-header('Location: ' . GoogleCalendar::authorizationUrl(Auth::userId()));
+header('Location: ' . GoogleCalendar::authorizationUrl(Auth::userId(), isset($_GET['find'])));
 exit;
