@@ -43,6 +43,12 @@ $connections = OAuthServer::connectionsFor(Auth::userId());
             <li>In a new chat, type <strong>@</strong> and pick BravoCollab.</li>
         </ol>
 
+        <h2 class="ai-heading">Adding files</h2>
+        <p class="ai-note">
+            Ask the assistant to put a photo or document on a card. ChatGPT can attach files from the chat itself.
+            Otherwise the assistant gives you a link that works for one hour: open it and drop the files, no sign-in needed.
+        </p>
+
         <h2 class="ai-heading">Your connections</h2>
         <?php if (!$connections): ?>
             <p class="ai-note">Nothing connected yet.</p>

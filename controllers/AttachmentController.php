@@ -10,7 +10,8 @@ class AttachmentController extends Controller
         $this->requirePost();
         $this->validateCSRF();
 
-        $cardId = (int) ($_POST['card_id'] ?? 0);
+        [$fields, $file, $isLocal] = $this->uploadInput();
+        $cardId = (int) ($fields['card_id'] ?? 0);
         if (!$cardId) {
             $this->json(['error' => 'Card ID required'], 400);
             return;
@@ -23,8 +24,8 @@ class AttachmentController extends Controller
         }
         $this->requireBoardAccess($boardId);
 
-        $commentId = isset($_POST['comment_id']) && $_POST['comment_id'] !== ''
-            ? (int) $_POST['comment_id']
+        $commentId = isset($fields['comment_id']) && $fields['comment_id'] !== ''
+            ? (int) $fields['comment_id']
             : null;
         if ($commentId) {
             $db0 = Database::get();
@@ -36,13 +37,13 @@ class AttachmentController extends Controller
             }
         }
 
-        if (empty($_FILES['file'])) {
+        if (empty($file)) {
             $this->json(['error' => 'No file uploaded'], 400);
             return;
         }
 
         try {
-            $fileData = FileUpload::handle($_FILES['file']);
+            $fileData = FileUpload::handle($file, null, $isLocal);
         } catch (RuntimeException $e) {
             $this->json(['error' => $e->getMessage()], 400);
             return;

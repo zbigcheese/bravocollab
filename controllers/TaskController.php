@@ -588,7 +588,8 @@ class TaskController extends Controller
         $this->requirePost();
         $this->validateCSRF();
 
-        $taskId = (int) ($_POST['task_id'] ?? 0);
+        [$fields, $file, $isLocal] = $this->uploadInput();
+        $taskId = (int) ($fields['task_id'] ?? 0);
         if (!$taskId) {
             $this->json(['error' => 'task_id required'], 400);
             return;
@@ -601,8 +602,8 @@ class TaskController extends Controller
         // Optional task_comment_id — when present, the upload belongs to
         // the comment thread rather than the task itself. Validate it
         // actually lives on this task to prevent cross-task injection.
-        $commentId = (isset($_POST['task_comment_id']) && $_POST['task_comment_id'] !== '')
-            ? (int) $_POST['task_comment_id']
+        $commentId = (isset($fields['task_comment_id']) && $fields['task_comment_id'] !== '')
+            ? (int) $fields['task_comment_id']
             : null;
         if ($commentId !== null) {
             $db0 = Database::get();
@@ -614,14 +615,14 @@ class TaskController extends Controller
             }
         }
 
-        if (empty($_FILES['file'])) {
+        if (empty($file)) {
             $this->json(['error' => 'No file uploaded'], 400);
             return;
         }
 
         require_once __DIR__ . '/../core/FileUpload.php';
         try {
-            $fileData = FileUpload::handle($_FILES['file']);
+            $fileData = FileUpload::handle($file, null, $isLocal);
         } catch (RuntimeException $e) {
             $this->json(['error' => $e->getMessage()], 400);
             return;

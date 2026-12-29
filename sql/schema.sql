@@ -584,4 +584,24 @@ CREATE TABLE IF NOT EXISTS `oauth_tokens` (
     INDEX `idx_expires` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Short-lived addresses for sending files to one card/task without signing in
+-- (upload.php), requested by an AI assistant. comment_id belongs to comments or
+-- task_comments, depending on which of card_id / task_id is set.
+CREATE TABLE IF NOT EXISTS `upload_links` (
+    `id`         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    `token_hash` CHAR(64) NOT NULL UNIQUE,
+    `user_id`    INT UNSIGNED NOT NULL,
+    `grant_id`   INT UNSIGNED NOT NULL,
+    `card_id`    INT UNSIGNED DEFAULT NULL,
+    `task_id`    INT UNSIGNED DEFAULT NULL,
+    `comment_id` INT UNSIGNED DEFAULT NULL,
+    `files`      INT UNSIGNED NOT NULL DEFAULT 0,
+    `expires_at` DATETIME NOT NULL,
+    FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`grant_id`) REFERENCES `oauth_grants`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`card_id`) REFERENCES `cards`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`task_id`) REFERENCES `tasks`(`id`) ON DELETE CASCADE,
+    INDEX `idx_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 SET FOREIGN_KEY_CHECKS = 1;

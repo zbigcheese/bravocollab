@@ -78,7 +78,7 @@ class AttachmentReader
     }
 
     /** Running out of memory can't be caught, so check before decoding. */
-    private static function hasMemoryFor(int $w, int $h): bool
+    public static function hasMemoryFor(int $w, int $h): bool
     {
         $needed = $w * $h * 5 + 64 * 1024 * 1024;
         $limit = self::bytes((string) ini_get('memory_limit'));

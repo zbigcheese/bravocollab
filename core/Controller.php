@@ -184,6 +184,20 @@ class Controller
         return $_POST[$key] ?? $default;
     }
 
+    /**
+     * Form fields and file of an upload. In-process callers pass a file that is
+     * already on this server; a web request can never name one.
+     *
+     * @return array{0:array,1:?array,2:bool} [fields, file, file is already here]
+     */
+    protected function uploadInput(): array
+    {
+        if (self::$internal !== null) {
+            return [self::$internal['body'], self::$internal['body']['file'] ?? null, true];
+        }
+        return [$_POST, $_FILES['file'] ?? null, false];
+    }
+
     protected function getJSON(): array
     {
         if (self::$internal !== null) return self::$internal['body'];

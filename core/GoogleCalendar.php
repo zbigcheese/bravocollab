@@ -26,6 +26,7 @@ class GoogleCalendar
     private const API_BASE    = 'https://www.googleapis.com/calendar/v3';
     private const SCOPE       = 'https://www.googleapis.com/auth/calendar';
     private const CAL_NAME    = 'BravoCollab';
+    private const CAL_ABOUT   = 'Cards and tasks assigned to you in BravoCollab.';
 
     /** Self-heal: create our two tables if they don't exist yet. */
     public static function ensureSchema(): void
@@ -153,8 +154,9 @@ class GoogleCalendar
 
     /**
      * Exchange the OAuth code for tokens, then create our dedicated calendar
-     * and store everything. A re-connect keeps the calendar from last time, so
-     * the user doesn't end up with a second one. Returns true on success.
+     * and store everything. If an earlier connection left a calendar in this
+     * Google account we go on in that one, so the user doesn't end up with
+     * several. Returns true on success.
      */
     public static function handleCallback(int $userId, string $code, string $state): bool
     {
@@ -184,38 +186,43 @@ class GoogleCalendar
 
         $previous   = self::getAccount($userId);
         $calendarId = $previous ? self::reusableCalendarId($accessToken, $previous['calendar_id']) : null;
-        $reused     = $calendarId !== null;
+        // Events to link to cards and tasks again; null = our links are still right.
+        $events     = null;
 
-        if (!$reused) {
-            // Create the dedicated calendar so we never touch the user's primary.
-            $calRes = self::apiCallRaw($accessToken, 'POST', '/calendars', [
-                'summary' => self::CAL_NAME,
-                'timeZone' => 'Europe/Belgrade',
-                'description' => 'Cards and tasks assigned to you in BravoCollab.',
-            ]);
-            if (empty($calRes['id'])) {
-                throw new RuntimeException('Calendar creation failed: ' . json_encode($calRes));
+        if ($calendarId === null) {
+            // Not one the user has hidden: they wouldn't see their cards in it.
+            $left = array_filter(self::ownCalendars($userId, $accessToken), static fn($c) => !$c['hidden']);
+            usort($left, static fn($a, $b) => strcmp($b['updated'], $a['updated']));
+            if ($left) {
+                $calendarId = $left[0]['id'];
+                $events     = $left[0]['events'];
+            } else {
+                // Create the dedicated calendar so we never touch the user's primary.
+                $calRes = self::apiCallRaw($accessToken, 'POST', '/calendars', [
+                    'summary' => self::CAL_NAME,
+                    'timeZone' => 'Europe/Belgrade',
+                    'description' => self::CAL_ABOUT,
+                ]);
+                if (empty($calRes['id'])) {
+                    throw new RuntimeException('Calendar creation failed: ' . json_encode($calRes));
+                }
+                $calendarId = $calRes['id'];
+                $events     = [];
             }
-            $calendarId = $calRes['id'];
         }
 
-        // Persist (REPLACE so a re-connect cleanly overwrites stale tokens).
-        Database::get()->prepare(
-            'REPLACE INTO google_calendar_accounts
-                (user_id, access_token, refresh_token, expires_at, calendar_id)
-             VALUES (:uid, :at, :rt, :exp, :cid)'
-        )->execute([
-            'uid' => $userId, 'at' => $accessToken, 'rt' => $refreshToken,
-            'exp' => $expiresAt, 'cid' => $calendarId,
-        ]);
-
-        // The event-id mappings belong to the calendar: keep them with the old
-        // one, wipe them for a new one so the first reconciliation starts fresh.
-        if (!$reused) {
+        self::locked($userId, static function () use ($userId, $accessToken, $refreshToken, $expiresAt, $calendarId, $events) {
+            // Persist (REPLACE so a re-connect cleanly overwrites stale tokens).
             Database::get()->prepare(
-                'DELETE FROM google_calendar_events WHERE user_id = :uid'
-            )->execute(['uid' => $userId]);
-        }
+                'REPLACE INTO google_calendar_accounts
+                    (user_id, access_token, refresh_token, expires_at, calendar_id)
+                 VALUES (:uid, :at, :rt, :exp, :cid)'
+            )->execute([
+                'uid' => $userId, 'at' => $accessToken, 'rt' => $refreshToken,
+                'exp' => $expiresAt, 'cid' => $calendarId,
+            ]);
+            if ($events !== null) self::linkEvents($userId, $events);
+        });
 
         // Initial bulk push so the user sees their data immediately rather
         // than waiting up to 15 min for the next cron pass.
@@ -238,6 +245,179 @@ class GoogleCalendar
             throw $e;
         }
         return ($entry['accessRole'] ?? '') === 'owner' && empty($entry['deleted']) ? $calendarId : null;
+    }
+
+    /**
+     * Every calendar our connections made in this Google account and what is in
+     * it. $currentId counts as ours even if the user renamed it. Calendars of
+     * other BravoCollab users who connected the same Google account are left out.
+     *
+     * @return array<int,array{id:string,color:string,hidden:bool,updated:string,events:array}>
+     */
+    private static function ownCalendars(int $userId, string $accessToken, ?string $currentId = null): array
+    {
+        $stmt = Database::get()->prepare('SELECT calendar_id FROM google_calendar_accounts WHERE user_id <> :uid');
+        $stmt->execute(['uid' => $userId]);
+        $taken = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+        $out = [];
+        $page = null;
+        do {
+            $res = self::apiCallRaw($accessToken, 'GET', '/users/me/calendarList?' . http_build_query(
+                ['minAccessRole' => 'owner', 'maxResults' => 250, 'showHidden' => 'true'] + ($page ? ['pageToken' => $page] : [])
+            ));
+            foreach ($res['items'] ?? [] as $c) {
+                $ours = $c['id'] === $currentId
+                    || (($c['summary'] ?? '') === self::CAL_NAME && ($c['description'] ?? '') === self::CAL_ABOUT);
+                if (!$ours || !empty($c['deleted']) || in_array($c['id'], $taken, true)) continue;
+                $out[] = ['id' => $c['id'], 'color' => $c['backgroundColor'] ?? '', 'hidden' => !empty($c['hidden'])] + self::readCalendar($accessToken, $c['id']);
+            }
+            $page = $res['nextPageToken'] ?? null;
+        } while ($page);
+        return $out;
+    }
+
+    /** @return array{updated:string,events:array} */
+    private static function readCalendar(string $accessToken, string $calendarId): array
+    {
+        $events = [];
+        $page = null;
+        do {
+            $res = self::apiCallRaw($accessToken, 'GET', '/calendars/' . rawurlencode($calendarId) . '/events?' . http_build_query([
+                'maxResults' => 2500,
+                'fields'     => 'updated,nextPageToken,items(id,summary,description,start,source,extendedProperties)',
+            ] + ($page ? ['pageToken' => $page] : [])));
+            $events = array_merge($events, $res['items'] ?? []);
+            $page = $res['nextPageToken'] ?? null;
+        } while ($page);
+        return ['updated' => $res['updated'] ?? '', 'events' => $events];
+    }
+
+    /**
+     * Which card, task or checklist item an event was made for; null if it
+     * isn't one of ours (the user added it by hand). Newer events say so
+     * themselves, older ones are recognised by their link and title. An item's
+     * id is 0 when no item with that text is left on the card.
+     *
+     * @return array{type:string,id:int,key:string}|null
+     */
+    private static function eventEntity(array $event): ?array
+    {
+        $tag = $event['extendedProperties']['private']['bravocollab'] ?? '';
+        if (preg_match('/^(card|task|item):(\d+)$/D', $tag, $m)) {
+            return ['type' => $m[1], 'id' => (int) $m[2], 'key' => $tag];
+        }
+        $link = $event['source']['url'] ?? '';
+        if ($link === '' && preg_match('/Open in BravoCollab: (\S+)/', $event['description'] ?? '', $m)) $link = $m[1];
+        $base = rtrim(self::config()['base_url'], '/') . '/index.php?page=board&';
+        if (strpos($link, $base) !== 0 || !preg_match('/&card=(\d+)(?:&task=(\d+))?$/D', $link, $m)) return null;
+
+        $cardId = (int) $m[1];
+        $taskId = (int) ($m[2] ?? 0);
+        $title  = $event['summary'] ?? '';
+        if (strpos($title, '☑ ') !== 0) {
+            [$type, $id] = $taskId ? ['task', $taskId] : ['card', $cardId];
+            return ['type' => $type, 'id' => $id, 'key' => "{$type}:{$id}"];
+        }
+        $stmt = Database::get()->prepare(
+            'SELECT ci.id FROM checklist_items ci JOIN checklists ch ON ch.id = ci.checklist_id
+             WHERE ch.card_id = :c AND COALESCE(ch.task_id, 0) = :t AND ci.content = :x ORDER BY ci.id LIMIT 1'
+        );
+        $stmt->execute(['c' => $cardId, 't' => $taskId, 'x' => mb_substr($title, 2)]);
+        $id = (int) $stmt->fetchColumn();
+        return ['type' => 'item', 'id' => $id, 'key' => $id ? "item:{$id}" : "{$link} {$title}"];
+    }
+
+    /**
+     * Rebuild the links between our cards/tasks and the events of the calendar
+     * now in use. The next sync then updates those events instead of adding
+     * them again. Events we can't place stay as they are.
+     */
+    private static function linkEvents(int $userId, array $events): void
+    {
+        $db = Database::get();
+        $db->prepare('DELETE FROM google_calendar_events WHERE user_id = :uid')->execute(['uid' => $userId]);
+        $insert = $db->prepare(
+            'INSERT IGNORE INTO google_calendar_events (user_id, entity_type, entity_id, google_event_id)
+             VALUES (:uid, :et, :eid, :geid)'
+        );
+        foreach ($events as $event) {
+            $entity = self::eventEntity($event);
+            if (!$entity || !$entity['id']) continue;
+            $insert->execute(['uid' => $userId, 'et' => $entity['type'], 'eid' => $entity['id'], 'geid' => $event['id']]);
+        }
+    }
+
+    /** The user's BravoCollab calendars for the settings page, the one in use first. */
+    public static function calendars(int $userId): array
+    {
+        $token   = self::validAccessToken($userId);
+        $current = self::getAccount($userId)['calendar_id'];
+        $list    = self::ownCalendars($userId, $token, $current);
+        usort($list, static fn($a, $b) => [$b['id'] === $current, $b['updated']] <=> [$a['id'] === $current, $a['updated']]);
+
+        $inUse = [];
+        $out = [];
+        foreach ($list as $cal) {
+            $only = [];
+            foreach ($cal['events'] as $event) {
+                $key = self::eventEntity($event)['key'] ?? null;
+                if ($cal['id'] === $current) {
+                    if ($key !== null) $inUse[$key] = true;
+                } elseif ($key === null || !isset($inUse[$key])) {
+                    $only[] = ['title' => $event['summary'] ?? '(no title)', 'date' => substr($event['start']['dateTime'] ?? $event['start']['date'] ?? '', 0, 10)];
+                }
+            }
+            $out[] = [
+                'id'        => $cal['id'],
+                'color'     => $cal['color'],
+                'in_use'    => $cal['id'] === $current,
+                'hidden'    => $cal['hidden'],
+                'updated'   => $cal['updated'],
+                'events'    => count($cal['events']),
+                'only_here' => $only,
+                'url'       => 'https://calendar.google.com/calendar/r/settings/calendar/' . rtrim(base64_encode($cal['id']), '='),
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Go on in another of the user's BravoCollab calendars. The one used until
+     * now stays in Google as it is.
+     */
+    public static function useCalendar(int $userId, string $calendarId): array
+    {
+        $token = self::validAccessToken($userId);
+        return self::locked($userId, static function () use ($userId, $token, $calendarId) {
+            $current = self::getAccount($userId)['calendar_id'];
+            if ($calendarId !== $current) {
+                $found = array_values(array_filter(self::ownCalendars($userId, $token), static fn($c) => $c['id'] === $calendarId));
+                if (!$found) throw new RuntimeException('That calendar is no longer in your Google account');
+                Database::get()->prepare('UPDATE google_calendar_accounts SET calendar_id = :c WHERE user_id = :uid')
+                    ->execute(['c' => $calendarId, 'uid' => $userId]);
+                self::linkEvents($userId, $found[0]['events']);
+            }
+            return self::syncUser($userId);
+        });
+    }
+
+    /**
+     * One sync per user at a time: two at once (cron and "Sync now") would both
+     * miss an event and add it twice. Calls may be nested.
+     */
+    private static function locked(int $userId, callable $work, int $waitSec = 60)
+    {
+        $db   = Database::get();
+        $lock = 'bc_gcal_' . $userId;
+        $stmt = $db->prepare('SELECT GET_LOCK(:l, :s)');
+        $stmt->execute(['l' => $lock, 's' => $waitSec]);
+        if ((int) $stmt->fetchColumn() !== 1) throw new RuntimeException('Another calendar sync is still running, try again in a minute');
+        try {
+            return $work();
+        } finally {
+            $db->prepare('SELECT RELEASE_LOCK(:l)')->execute(['l' => $lock]);
+        }
     }
 
     /**
@@ -290,6 +470,11 @@ class GoogleCalendar
     public static function syncUser(int $userId): array
     {
         self::ensureSchema();
+        return self::locked($userId, static fn() => self::syncUserNow($userId));
+    }
+
+    private static function syncUserNow(int $userId): array
+    {
         $account = self::getAccount($userId);
         if (!$account) return ['skipped' => 'not connected'];
         if (!empty($account['expired_at'])) return ['skipped' => 'expired'];
@@ -473,6 +658,13 @@ class GoogleCalendar
      * based on the desired state vs. the existing event mapping.
      */
     public static function syncEntityForUser(int $userId, string $entityType, int $entityId): void
+    {
+        $account = self::getAccount($userId);
+        if (!$account || !empty($account['expired_at'])) return;
+        self::locked($userId, static fn() => self::syncEntityNow($userId, $entityType, $entityId), 20);
+    }
+
+    private static function syncEntityNow(int $userId, string $entityType, int $entityId): void
     {
         $account = self::getAccount($userId);
         if (!$account || !empty($account['expired_at'])) return;
@@ -862,6 +1054,8 @@ class GoogleCalendar
             'end'         => $endSpec,
             'status'      => $entity['completed'] ? 'cancelled' : 'confirmed',
             'source'      => ['title' => 'BravoCollab', 'url' => $cardUrl],
+            // Lets eventEntity() recognise the event if our link to it is lost.
+            'extendedProperties' => ['private' => ['bravocollab' => $entity['entity_type'] . ':' . $entity['entity_id']]],
         ];
     }
 

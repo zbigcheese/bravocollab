@@ -451,6 +451,8 @@ echo "Google Calendar: synced {$gcalSummary['users']} user(s) — "
 require_once __DIR__ . '/core/OAuthServer.php';
 $oauthPruned = OAuthServer::prune();
 echo "Pruned {$oauthPruned} expired AI-assistant codes/tokens.\n";
+require_once __DIR__ . '/core/UploadLinks.php';
+UploadLinks::prune();
 
 echo "Cron job complete.\n";
 

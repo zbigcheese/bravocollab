@@ -24,7 +24,7 @@ require_once __DIR__ . '/core/McpTools.php';
 const MCP_MODERN        = '2026-07-28';
 const MCP_LEGACY        = ['2025-11-25', '2025-06-18'];
 const MCP_META_VERSION  = 'io.modelcontextprotocol/protocolVersion';
-const MCP_SERVER_INFO   = ['name' => 'bravocollab', 'title' => 'BravoCollab', 'version' => '1.2.0'];
+const MCP_SERVER_INFO   = ['name' => 'bravocollab', 'title' => 'BravoCollab', 'version' => '1.3.0'];
 const MCP_MAX_BODY      = 1048576;
 
 function mcp_send(int $status, ?array $body): void
@@ -150,7 +150,7 @@ try {
 
     // ---- Run as the token's user ----
     Auth::actAs($auth['user']);
-    $tools = new McpTools($auth['write']);
+    $tools = new McpTools($auth['write'], $auth['grant_id'], $auth['app']);
     $extra = $modern ? ['ttlMs' => 300000, 'cacheScope' => 'private'] : [];
 
     switch ($method) {

@@ -1,8 +1,11 @@
 <?php
 
+require_once __DIR__ . '/AttachmentReader.php';
+
 class FileUpload
 {
-    public static function handle(array $file, int $maxSize = null): array
+    /** $isLocal: the file was put on this server by our own code, not by PHP's upload handling. */
+    public static function handle(array $file, int $maxSize = null, bool $isLocal = false): array
     {
         $config = require __DIR__ . '/../config/config.php';
         $maxSize = $maxSize ?? $config['max_upload_size'];
@@ -29,9 +32,11 @@ class FileUpload
         $uploadDir = $config['upload_dir'] . '/attachments';
         $destPath = $uploadDir . '/' . $storedName;
 
-        if (!move_uploaded_file($file['tmp_name'], $destPath)) {
+        $moved = $isLocal ? @rename($file['tmp_name'], $destPath) : move_uploaded_file($file['tmp_name'], $destPath);
+        if (!$moved) {
             throw new RuntimeException('Failed to save uploaded file');
         }
+        if ($isLocal) @chmod($destPath, 0666 & ~umask()); // as move_uploaded_file() does
 
         $isImage = in_array($mimeType, IMAGE_MIME_TYPES, true);
         $thumbnailPath = null;
@@ -60,6 +65,8 @@ class FileUpload
     {
         $info = @getimagesize($source);
         if (!$info) return false;
+        // Large phone photos: better no thumbnail than a crash after the upload.
+        if (!AttachmentReader::hasMemoryFor($info[0], $info[1])) return false;
 
         $mime = $info['mime'];
         switch ($mime) {

@@ -81,6 +81,43 @@ class GoogleCalendarController extends Controller
         }
     }
 
+    /** BravoCollab calendars in the user's Google account (settings page). */
+    public function calendars(): void
+    {
+        $this->requireAuth();
+        $this->requireGet();
+
+        if (!GoogleCalendar::isConnected(Auth::userId()) || GoogleCalendar::isExpired(Auth::userId())) {
+            $this->json(['calendars' => []]);
+            return;
+        }
+        try {
+            $list = GoogleCalendar::calendars(Auth::userId());
+            // The user may have deleted the calendar in use in Google.
+            $this->json(['calendars' => $list, 'missing' => !in_array(true, array_column($list, 'in_use'), true)]);
+        } catch (Throwable $e) {
+            $this->json(['error' => $e->getMessage()], 500);
+        }
+    }
+
+    public function useCalendar(): void
+    {
+        $this->requireAuth();
+        $this->requirePost();
+        $this->validateCSRF();
+
+        $id = $this->getJSON()['calendar_id'] ?? '';
+        if (!is_string($id) || $id === '' || !GoogleCalendar::isConnected(Auth::userId())) {
+            $this->json(['error' => 'Not connected to Google Calendar'], 400);
+            return;
+        }
+        try {
+            $this->json(['success' => true, 'result' => GoogleCalendar::useCalendar(Auth::userId(), $id)]);
+        } catch (Throwable $e) {
+            $this->json(['error' => $e->getMessage()], 500);
+        }
+    }
+
     public function syncNow(): void
     {
         $this->requireAuth();

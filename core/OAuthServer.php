@@ -368,12 +368,12 @@ class OAuthServer
 
     // ---- Using and revoking access ----
 
-    /** @return array{user:array,write:bool}|null */
+    /** @return array{user:array,write:bool,grant_id:int,app:string}|null */
     public static function authenticate(string $token): ?array
     {
         $db = Database::get();
         $stmt = $db->prepare(
-            "SELECT u.id, u.role, u.display_name, g.id AS grant_id, g.scope,
+            "SELECT u.id, u.role, u.display_name, g.id AS grant_id, g.app_name, g.scope,
                     (g.last_used_at IS NULL OR g.last_used_at < DATE_SUB(NOW(), INTERVAL 5 MINUTE)) AS is_stale
              FROM oauth_tokens t
              JOIN oauth_grants g ON g.id = t.grant_id
@@ -392,6 +392,8 @@ class OAuthServer
         return [
             'user'  => ['id' => (int) $row['id'], 'role' => $row['role'], 'display_name' => $row['display_name']],
             'write' => in_array(self::SCOPE_WRITE, explode(' ', $row['scope']), true),
+            'grant_id' => (int) $row['grant_id'],
+            'app' => $row['app_name'],
         ];
     }
 
