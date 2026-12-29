@@ -396,6 +396,16 @@
     opacity: 1;
 }
 
+/* Between the items with a due date and those without one */
+.cl-no-due-heading {
+    margin-top: 6px;
+    padding: 6px 0 2px;
+    border-top: 1px solid var(--color-border);
+    color: var(--color-text-light);
+    font-size: 0.8571rem;
+    font-weight: 600;
+}
+
 .add-checklist-item {
     display: flex;
     gap: 8px;
@@ -1302,12 +1312,47 @@
     text-decoration: line-through;
     color: var(--color-text-light);
 }
-.task-row-main { flex: 1; min-width: 0; }
+.task-row-main { display: flex; align-items: flex-start; flex: 1; min-width: 0; }
+.task-row-text { flex: 1; min-width: 0; }
 .task-row-title { font-weight: 600; font-size: 1rem; }
 .task-row-counts { font-size: 0.8571rem; color: var(--color-text-light); margin-top: 2px; }
 .task-row-meta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .task-row-assignees { display: flex; gap: 2px; }
 .task-row-chevron { color: var(--color-text-light); font-size: 1.2857rem; }
+
+/* Arrow by the task name, and the checklists it opens under the row */
+.task-row-toggle {
+    position: relative;
+    flex-shrink: 0;
+    width: 1.7143rem;
+    height: 1.7143rem;
+    margin: -0.1429rem 0.1429rem -0.1429rem -0.3571rem; /* takes up 1.5rem */
+    padding: 0.2857rem;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--color-text-light);
+    cursor: pointer;
+}
+/* Names line up, with or without an arrow */
+.tasks-root-list:has(.task-row-toggle) .task-row-main:not(:has(.task-row-toggle)) { padding-left: 1.5rem; }
+.task-row-toggle:hover { background: rgba(9,30,66,0.08); color: var(--color-text); }
+.task-row-toggle svg { display: block; width: 100%; height: 100%; transition: transform 0.15s; }
+.task-row-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.tasks-root-list .task-row.is-expanded { margin-bottom: 0; border-radius: 6px 6px 0 0; }
+.task-row-checklists {
+    margin-bottom: 6px;
+    padding: 6px 10px 8px;
+    border: 1px solid var(--color-border);
+    border-top: 0;
+    border-radius: 0 0 6px 6px;
+}
+.task-row-checklist-title { font-size: 0.9286rem; font-weight: 600; }
+.checklist-items-list + .task-row-checklist-title { margin-top: 10px; }
+@media (max-width: 768px) {
+    /* A near miss would open the task instead */
+    .task-row-toggle::after { content: ''; position: absolute; inset: -10px -6px -10px -10px; }
+}
 
 .task-due-pill {
     font-size: 0.7857rem;

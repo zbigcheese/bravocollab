@@ -15,11 +15,11 @@ const CardModal = {
         return this._staged[key] = this._staged[key] || [];
     },
 
-    // Checklists on the card plus those on the open task page. Both render
-    // inside this modal and share the handlers below.
+    // Checklists on the card plus those of its tasks. All render inside this
+    // modal and share the handlers below.
     allChecklists() {
-        const onTask = (typeof TaskView !== 'undefined' && TaskView.openTask?.checklists) || [];
-        return [...(this.currentCard?.checklists || []), ...onTask];
+        const onTasks = typeof TaskView !== 'undefined' ? TaskView.shownChecklists() : [];
+        return [...(this.currentCard?.checklists || []), ...onTasks];
     },
 
     findChecklist(checklistId) {
@@ -380,12 +380,35 @@ const CardModal = {
         `;
     },
 
+    noDueHeading: '<div class="cl-no-due-heading">Bez roka</div>',
+
+    // Undated items come last. When dated ones precede them, a heading marks
+    // where they start.
+    renderChecklistItems(cl) {
+        const firstUndated = cl.items.findIndex(i => !i.due_date);
+        return cl.items.map((item, n) =>
+            (n > 0 && n === firstUndated ? this.noDueHeading : '') + this.renderChecklistItem(item, cl.id)
+        ).join('');
+    },
+
+    // Same heading after an item was added or removed without a re-render.
+    updateNoDueHeading(checklistId) {
+        const list = document.querySelector(`.checklist-items-list[data-checklist-id="${checklistId}"]`);
+        const items = this.findChecklist(checklistId)?.items || [];
+        list?.querySelector('.cl-no-due-heading')?.remove();
+        const firstUndated = items.findIndex(i => !i.due_date);
+        if (firstUndated > 0) {
+            list?.querySelector(`.checklist-item[data-item-id="${items[firstUndated].id}"]`)
+                ?.insertAdjacentHTML('beforebegin', this.noDueHeading);
+        }
+    },
+
     renderSingleChecklist(cl) {
         const total = cl.items.length;
         const checked = cl.items.filter(i => i.is_checked).length;
         const pct = total > 0 ? Math.round((checked / total) * 100) : 0;
 
-        const items = cl.items.map(item => this.renderChecklistItem(item, cl.id)).join('');
+        const items = this.renderChecklistItems(cl);
 
         return `
             <div class="card-section checklist-section" data-checklist-id="${cl.id}">
@@ -602,6 +625,7 @@ const CardModal = {
         if (Drafts.pendingIn(overlay)) App.showToast('Your unsent text is kept as a draft.', 'info');
         overlay?.remove();
         this.currentCard = null;
+        if (typeof TaskView !== 'undefined') TaskView.expanded.clear();
         const url = new URL(window.location);
         url.searchParams.delete('card');
         // Also drop `task` — closing the modal collapses the entire
@@ -1407,6 +1431,7 @@ const CardModal = {
                 this.findChecklist(checklistId)?.items.push(newItem);
                 document.querySelector(`.checklist-items-list[data-checklist-id="${checklistId}"]`)
                     ?.insertAdjacentHTML('beforeend', this.renderChecklistItem(newItem, checklistId));
+                this.updateNoDueHeading(checklistId);
                 this.updateChecklistProgress(checklistId);
                 Drafts.clear(`checklist:${checklistId}:add`);
                 input.value = '';
@@ -1419,6 +1444,7 @@ const CardModal = {
     },
 
     updateChecklistProgress(checklistId) {
+        if (typeof TaskView !== 'undefined') TaskView.updateRowCount(checklistId);
         const section = document.querySelector(`.checklist-section[data-checklist-id="${checklistId}"]`);
         if (!section) return;
         const boxes = Array.from(section.querySelectorAll('.checklist-item input[type="checkbox"]'));
@@ -1452,6 +1478,7 @@ const CardModal = {
             const cl = this.findChecklist(checklistId);
             if (cl) cl.items = cl.items.filter(i => i.id !== itemId);
             document.querySelector(`.checklist-item[data-item-id="${itemId}"]`)?.remove();
+            this.updateNoDueHeading(checklistId);
             this.updateChecklistProgress(checklistId);
             this.refreshBoardCard();
         } catch (e) {
@@ -1517,7 +1544,8 @@ const CardModal = {
                 // Reload: a new due date can change the order of the items.
                 const onCard = (this.currentCard.checklists || []).some(cl => cl.id === checklistId);
                 if (onCard) this.open(this.currentCard.id);
-                else TaskView.openTaskPage(TaskView.openTaskId, false);
+                else if (TaskView.openTaskId) TaskView.openTaskPage(TaskView.openTaskId, false);
+                else TaskView.refresh();
             } catch (e) {
                 App.showToast(e.message, 'error');
             }

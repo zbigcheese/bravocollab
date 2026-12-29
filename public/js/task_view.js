@@ -25,6 +25,8 @@ const TaskView = {
     tasks: [],
     openTaskId: null,
     openTask: null,
+    // Tasks whose checklists are expanded on the card, until it is closed.
+    expanded: new Set(),
     // Stack of task IDs the user navigated into — feeds the back button.
     navStack: [],
     // Files waiting for their comment to be sent, keyed by task id. They
@@ -108,7 +110,11 @@ const TaskView = {
             el.innerHTML = '<div class="task-empty">No tasks yet. Click "+ Add task" to get started.</div>';
             return;
         }
-        el.innerHTML = this.tasks.map(t => this.rowHtml(t)).join('');
+        // An open task page shows the same items, so leave them out here then:
+        // the checklist code looks items up by id and expects each one once.
+        el.innerHTML = this.tasks.map(t =>
+            this.rowHtml(t) + (this.openTaskId ? '' : this.rowChecklistsHtml(t))
+        ).join('');
         // Delegated click → open the task page.
         el.querySelectorAll('[data-task-id]').forEach(row => {
             row.addEventListener('click', (e) => {
@@ -120,6 +126,57 @@ const TaskView = {
         el.querySelectorAll('.task-accept-btn').forEach(btn => {
             btn.addEventListener('click', () => this.acceptTask(parseInt(btn.dataset.taskId)));
         });
+        el.querySelectorAll('.task-row-toggle').forEach(btn => {
+            btn.addEventListener('click', () => this.toggleRowChecklists(btn));
+        });
+    },
+
+    // ---- Checklists expanded under a task on the card ----
+    // The ones on screen: of the open task page, or of the tasks on the card.
+    shownChecklists() {
+        if (this.openTaskId) return this.openTask?.checklists || [];
+        return this.tasks.flatMap(t => t.checklists || []);
+    },
+
+    rowChecklistsHtml(t) {
+        const id = parseInt(t.id);
+        const lists = (t.checklists || []).filter(cl => cl.items.length);
+        if (!lists.length) return '';
+        return `
+            <div class="task-row-checklists" id="taskRowChecklists${id}" ${this.expanded.has(id) ? '' : 'hidden'}>
+                ${lists.map(cl => `
+                    <div class="task-row-checklist-title">${App.escapeHtml(cl.title)}</div>
+                    <div class="checklist-items-list" data-checklist-id="${cl.id}">${CardModal.renderChecklistItems(cl)}</div>
+                `).join('')}
+            </div>
+        `;
+    },
+
+    toggleRowChecklists(btn) {
+        const row = btn.closest('.task-row');
+        const id = parseInt(row.dataset.taskId);
+        const open = !this.expanded.delete(id);
+        if (open) this.expanded.add(id);
+        row.classList.toggle('is-expanded', open);
+        btn.setAttribute('aria-expanded', open);
+        document.getElementById(`taskRowChecklists${id}`).hidden = !open;
+    },
+
+    // After an item was ticked or removed there.
+    updateRowCount(checklistId) {
+        if (this.openTaskId) return;
+        const task = this.tasks.find(t => (t.checklists || []).some(cl => parseInt(cl.id) === parseInt(checklistId)));
+        if (!task) return;
+        const items = task.checklists.flatMap(cl => cl.items);
+        task.item_count = items.length;
+        task.item_done_count = items.filter(i => i.is_checked).length;
+        const count = document.querySelector(`#tasksRootList .task-row[data-task-id="${task.id}"] .task-row-items`);
+        if (items.length && count) count.innerHTML = this.itemCountText(task);
+        else this.renderRootList();
+    },
+
+    itemCountText(t) {
+        return `&#9745; ${t.item_done_count}/${t.item_count}`;
     },
 
     rowHtml(t) {
@@ -136,16 +193,28 @@ const TaskView = {
             : '';
         const counts = [];
         if (t.child_count > 0)       counts.push(`<span title="Sub-tasks">${t.child_count} sub</span>`);
-        if (t.item_count > 0)        counts.push(`<span title="Checklist items">&#9745; ${t.item_done_count}/${t.item_count}</span>`);
+        if (t.item_count > 0)        counts.push(`<span class="task-row-items" title="Checklist items">${this.itemCountText(t)}</span>`);
         if (t.comment_count > 0)     counts.push(`<span title="Comments">&#128172; ${t.comment_count}</span>`);
         if (t.attachment_count > 0)  counts.push(`<span title="Attachments">&#128206; ${t.attachment_count}</span>`);
         const completeCls = parseInt(t.is_complete) === 1 ? ' is-complete' : '';
+        // Only the list on the card comes with the items (not the sub-tasks
+        // on a task page), so only there can they be expanded.
+        const canExpand = t.item_count > 0 && !!t.checklists;
+        const isExpanded = canExpand && this.expanded.has(id);
+        const toggleHtml = canExpand ? `
+            <button type="button" class="task-row-toggle" data-noopen aria-expanded="${isExpanded}"
+                    aria-controls="taskRowChecklists${id}" aria-label="Checklist" title="Show or hide the checklist">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>
+            </button>` : '';
 
         return `
-            <div class="task-row${completeCls}" data-task-id="${id}">
+            <div class="task-row${completeCls}${isExpanded ? ' is-expanded' : ''}" data-task-id="${id}">
                 <div class="task-row-main">
-                    <div class="task-row-title">${App.escapeHtml(t.title)}</div>
-                    ${counts.length ? `<div class="task-row-counts">${counts.join(' &middot; ')}</div>` : ''}
+                    ${toggleHtml}
+                    <div class="task-row-text">
+                        <div class="task-row-title">${App.escapeHtml(t.title)}</div>
+                        ${counts.length ? `<div class="task-row-counts">${counts.join(' &middot; ')}</div>` : ''}
+                    </div>
                 </div>
                 <div class="task-row-meta">
                     ${dueHtml}
@@ -227,6 +296,7 @@ const TaskView = {
         // Drop ?task= so the URL reflects "card only" once again.
         this.syncUrl(null);
         // The list on the card may be out of date after changes on the page.
+        this.renderRootList();
         this.refresh();
     },
 
@@ -258,6 +328,7 @@ const TaskView = {
             body.appendChild(page);
         }
 
+        this.renderRootList();
         Drafts.captureFocus();
         page.innerHTML = this.taskPageHtml(task);
         this.bindTaskPageEvents(page, task);

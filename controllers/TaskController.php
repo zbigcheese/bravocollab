@@ -40,7 +40,16 @@ class TaskController extends Controller
         }
         $this->requireBoardAccess($boardId);
 
-        $this->json(['tasks' => $this->buildTaskTree($cardId)]);
+        // With the checklist items, so the card can expand them under a task.
+        $tasks = $this->buildTaskTree($cardId);
+        require_once __DIR__ . '/../models/Card.php';
+        $card = new Card();
+        foreach ($tasks as &$task) {
+            $task['checklists'] = $task['item_count'] ? $card->checklistsWithItems($cardId, (int) $task['id']) : [];
+        }
+        unset($task);
+
+        $this->json(['tasks' => $tasks]);
     }
 
     /** Single task + full detail (description, assignees, comments, attachments, children). */
