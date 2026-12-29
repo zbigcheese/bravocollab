@@ -52,6 +52,7 @@
             btn.disabled = true; btn.textContent = 'Syncing…';
             try {
                 const res = await App.api('google_calendar.sync_now', {});
+                if (res.expired) { window.location.href = 'index.php?page=settings_calendar'; return; }
                 const r = res.result || {};
                 App.showToast(`Synced: ${r.created||0} created, ${r.updated||0} updated, ${r.deleted||0} removed.`, 'success');
             } catch (err) {
@@ -63,8 +64,9 @@
         async function calendarDisconnect() {
             if (!confirm('Disconnect Google Calendar? The BravoCollab calendar will be removed from your Google account.')) return;
             try {
-                await App.api('google_calendar.disconnect', {});
-                window.location.reload();
+                const res = await App.api('google_calendar.disconnect', {});
+                if (res.calendar_removed) window.location.reload();
+                else window.location.href = 'index.php?page=settings_calendar&disconnected=kept';
             } catch (e) {
                 App.showToast(e.message || 'Failed to disconnect', 'error');
             }

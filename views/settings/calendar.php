@@ -4,8 +4,9 @@ require_once __DIR__ . '/../../core/GoogleCalendar.php';
 $configured  = GoogleCalendar::isConfigured();
 $connected   = $configured && GoogleCalendar::isConnected(Auth::userId());
 $account     = $connected ? GoogleCalendar::getAccount(Auth::userId()) : null;
+$expired     = $connected && !empty($account['expired_at']);
 $flashError  = isset($_GET['error']) ? (string) $_GET['error'] : null;
-$flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ? '2' : null);
+$flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ? ($_GET['disconnected'] === 'kept' ? '3' : '2') : null);
 ?>
 <div class="settings-page">
     <div class="settings-card">
@@ -35,6 +36,11 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
             <div class="settings-flash settings-flash-ok">Connected. Initial sync is running.</div>
         <?php elseif ($flashOk === '2'): ?>
             <div class="settings-flash settings-flash-ok">Disconnected. The BravoCollab calendar has been removed from your Google account.</div>
+        <?php elseif ($flashOk === '3'): ?>
+            <div class="settings-flash settings-flash-warn">
+                Disconnected. We couldn't remove the BravoCollab calendar from
+                your Google account, so delete it yourself in Google Calendar.
+            </div>
         <?php endif; ?>
 
         <?php if (!$configured): ?>
@@ -42,6 +48,19 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
                 Integration is not configured on the server. Please contact
                 your administrator.
             </div>
+        <?php elseif ($expired): ?>
+            <div class="settings-status settings-status-expired">
+                <strong>Connection expired</strong>
+                <span>Your calendar hasn't been updated since about <?php echo htmlspecialchars(date('j M Y', strtotime($account['expires_at']))); ?>.</span>
+            </div>
+            <div class="settings-actions">
+                <a href="index.php?page=google_connect" class="btn btn-primary">Reconnect</a>
+                <button type="button" class="btn btn-secondary" id="disconnectBtn" data-expired="1">Disconnect</button>
+            </div>
+            <p class="settings-fineprint">
+                Choose the same Google account when you reconnect and we'll
+                continue in the BravoCollab calendar you already have.
+            </p>
         <?php elseif ($connected): ?>
             <div class="settings-status settings-status-on">
                 <strong>Connected</strong>
@@ -83,6 +102,7 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
 .settings-status { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; border-radius: 6px; margin-bottom: 14px; }
 .settings-status-on  { background: #E3FCEF; }
 .settings-status-off { background: #F4F5F7; }
+.settings-status-expired { background: #FFFAE6; }
 .settings-status strong { color: #172b4d; font-size: 1.1429rem; }
 .settings-status span { color: #5e6c84; font-size: 0.9286rem; }
 .settings-actions { display: flex; gap: 10px; margin-bottom: 8px; }
@@ -90,11 +110,14 @@ $flashOk     = isset($_GET['connected']) ? '1' : (isset($_GET['disconnected']) ?
 </style>
 
 <script>
-document.getElementById('disconnectBtn')?.addEventListener('click', async () => {
-    if (!confirm('Disconnect Google Calendar? The BravoCollab calendar will be removed from your Google account.')) return;
+document.getElementById('disconnectBtn')?.addEventListener('click', async (e) => {
+    const question = e.currentTarget.dataset.expired
+        ? 'Disconnect Google Calendar? The connection has expired, so the BravoCollab calendar will stay in your Google account until you delete it there.'
+        : 'Disconnect Google Calendar? The BravoCollab calendar will be removed from your Google account.';
+    if (!confirm(question)) return;
     try {
-        await App.api('google_calendar.disconnect', {});
-        window.location.href = 'index.php?page=settings_calendar&disconnected=1';
+        const res = await App.api('google_calendar.disconnect', {});
+        window.location.href = 'index.php?page=settings_calendar&disconnected=' + (res.calendar_removed ? '1' : 'kept');
     } catch (e) {
         App.showToast(e.message || 'Failed to disconnect', 'error');
     }
@@ -107,6 +130,7 @@ document.getElementById('syncNowBtn')?.addEventListener('click', async (e) => {
     btn.textContent = 'Syncing…';
     try {
         const res = await App.api('google_calendar.sync_now', {});
+        if (res.expired) { window.location.href = 'index.php?page=settings_calendar'; return; }
         const r = res.result || {};
         const failed = r.failed ? `, ${r.failed} failed` : '';
         App.showToast(`Synced: ${r.created||0} created, ${r.updated||0} updated, ${r.deleted||0} removed${failed}.`, r.failed ? 'error' : 'success');

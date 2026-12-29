@@ -17,6 +17,7 @@ class GoogleCalendarController extends Controller
             'configured'   => $configured,
             'connected'    => $connected,
             'connected_at' => $account['connected_at'] ?? null,
+            'expired'      => !empty($account['expired_at']),
         ]);
     }
 
@@ -27,8 +28,8 @@ class GoogleCalendarController extends Controller
         $this->validateCSRF();
 
         try {
-            GoogleCalendar::disconnect(Auth::userId());
-            $this->json(['success' => true]);
+            $calendarRemoved = GoogleCalendar::disconnect(Auth::userId());
+            $this->json(['success' => true, 'calendar_removed' => $calendarRemoved]);
         } catch (Throwable $e) {
             $this->json(['error' => $e->getMessage()], 500);
         }
@@ -93,9 +94,16 @@ class GoogleCalendarController extends Controller
 
         try {
             $result = GoogleCalendar::syncUser(Auth::userId());
-            $this->json(['success' => true, 'result' => $result]);
         } catch (Throwable $e) {
-            $this->json(['error' => $e->getMessage()], 500);
+            // An expired connection is answered below, not as an error.
+            if (!GoogleCalendar::isExpired(Auth::userId())) {
+                $this->json(['error' => $e->getMessage()], 500);
+                return;
+            }
+            $result = ['skipped' => 'expired'];
         }
+
+        $expired = ($result['skipped'] ?? '') === 'expired';
+        $this->json(['success' => !$expired, 'expired' => $expired, 'result' => $result]);
     }
 }

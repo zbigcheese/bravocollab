@@ -41,6 +41,7 @@ class GoogleCalendar
                 `expires_at`    DATETIME NOT NULL,
                 `calendar_id`   VARCHAR(255) NOT NULL,
                 `connected_at`  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                `expired_at`    DATETIME DEFAULT NULL,
                 FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
         );
@@ -74,6 +75,18 @@ class GoogleCalendar
             error_log('Widening google_calendar_events.entity_type failed: ' . $e->getMessage());
         }
 
+        // Set once Google refuses our refresh token (see markExpired()).
+        try {
+            if (!$db->query("SHOW COLUMNS FROM `google_calendar_accounts` LIKE 'expired_at'")->fetch()) {
+                $db->exec("ALTER TABLE `google_calendar_accounts` ADD COLUMN `expired_at` DATETIME DEFAULT NULL");
+            }
+        } catch (PDOException $e) {
+            // 1060 = a parallel request added the column a moment ago.
+            if ((int) ($e->errorInfo[1] ?? 0) !== 1060) {
+                error_log('Adding google_calendar_accounts.expired_at failed: ' . $e->getMessage());
+            }
+        }
+
         $checked = true;
     }
 
@@ -102,6 +115,13 @@ class GoogleCalendar
         $stmt->execute(['uid' => $userId]);
         $row = $stmt->fetch();
         return $row ?: null;
+    }
+
+    /** Connected once, but Google no longer accepts the connection. */
+    public static function isExpired(int $userId): bool
+    {
+        $account = self::getAccount($userId);
+        return $account !== null && !empty($account['expired_at']);
     }
 
     /**
@@ -133,7 +153,8 @@ class GoogleCalendar
 
     /**
      * Exchange the OAuth code for tokens, then create our dedicated calendar
-     * and store everything. Returns true on success.
+     * and store everything. A re-connect keeps the calendar from last time, so
+     * the user doesn't end up with a second one. Returns true on success.
      */
     public static function handleCallback(int $userId, string $code, string $state): bool
     {
@@ -161,16 +182,22 @@ class GoogleCalendar
         $expiresIn    = (int) ($tokenRes['expires_in'] ?? 3600);
         $expiresAt    = date('Y-m-d H:i:s', time() + $expiresIn - 60);
 
-        // Create the dedicated calendar so we never touch the user's primary.
-        $calRes = self::apiCallRaw($accessToken, 'POST', '/calendars', [
-            'summary' => self::CAL_NAME,
-            'timeZone' => 'Europe/Belgrade',
-            'description' => 'Cards and tasks assigned to you in BravoCollab.',
-        ]);
-        if (empty($calRes['id'])) {
-            throw new RuntimeException('Calendar creation failed: ' . json_encode($calRes));
+        $previous   = self::getAccount($userId);
+        $calendarId = $previous ? self::reusableCalendarId($accessToken, $previous['calendar_id']) : null;
+        $reused     = $calendarId !== null;
+
+        if (!$reused) {
+            // Create the dedicated calendar so we never touch the user's primary.
+            $calRes = self::apiCallRaw($accessToken, 'POST', '/calendars', [
+                'summary' => self::CAL_NAME,
+                'timeZone' => 'Europe/Belgrade',
+                'description' => 'Cards and tasks assigned to you in BravoCollab.',
+            ]);
+            if (empty($calRes['id'])) {
+                throw new RuntimeException('Calendar creation failed: ' . json_encode($calRes));
+            }
+            $calendarId = $calRes['id'];
         }
-        $calendarId = $calRes['id'];
 
         // Persist (REPLACE so a re-connect cleanly overwrites stale tokens).
         Database::get()->prepare(
@@ -182,11 +209,13 @@ class GoogleCalendar
             'exp' => $expiresAt, 'cid' => $calendarId,
         ]);
 
-        // Wipe any stale event-id mappings from a previous connection so the
-        // first reconciliation starts fresh.
-        Database::get()->prepare(
-            'DELETE FROM google_calendar_events WHERE user_id = :uid'
-        )->execute(['uid' => $userId]);
+        // The event-id mappings belong to the calendar: keep them with the old
+        // one, wipe them for a new one so the first reconciliation starts fresh.
+        if (!$reused) {
+            Database::get()->prepare(
+                'DELETE FROM google_calendar_events WHERE user_id = :uid'
+            )->execute(['uid' => $userId]);
+        }
 
         // Initial bulk push so the user sees their data immediately rather
         // than waiting up to 15 min for the next cron pass.
@@ -196,14 +225,35 @@ class GoogleCalendar
     }
 
     /**
+     * The calendar from an earlier connection, if this Google account still
+     * owns it. Null when it was deleted, or when the user has now signed in
+     * with a different Google account.
+     */
+    private static function reusableCalendarId(string $accessToken, string $calendarId): ?string
+    {
+        try {
+            $entry = self::apiCallRaw($accessToken, 'GET', '/users/me/calendarList/' . rawurlencode($calendarId));
+        } catch (RuntimeException $e) {
+            if (in_array($e->getCode(), [403, 404, 410], true)) return null;
+            throw $e;
+        }
+        return ($entry['accessRole'] ?? '') === 'owner' && empty($entry['deleted']) ? $calendarId : null;
+    }
+
+    /**
      * Disconnect: revoke at Google, delete the calendar (which removes all
      * events server-side), drop our local rows.
+     *
+     * Returns false when the calendar had to stay in the user's Google account
+     * (an expired connection can't delete it).
      */
     public static function disconnect(int $userId): bool
     {
         self::ensureSchema();
         $account = self::getAccount($userId);
         if (!$account) return true;
+
+        $calendarRemoved = true;
 
         // Try to delete the calendar (Google removes all events with it).
         try {
@@ -215,6 +265,8 @@ class GoogleCalendar
             );
         } catch (Throwable $e) {
             // Best-effort — keep going so local cleanup still happens.
+            // 404/410: the user had already deleted the calendar.
+            $calendarRemoved = in_array($e->getCode(), [404, 410], true);
         }
 
         // Revoke the token so the user sees the app removed in their Google
@@ -228,7 +280,7 @@ class GoogleCalendar
            ->execute(['uid' => $userId]);
         $db->prepare('DELETE FROM google_calendar_accounts WHERE user_id = :uid')
            ->execute(['uid' => $userId]);
-        return true;
+        return $calendarRemoved;
     }
 
     /**
@@ -240,6 +292,7 @@ class GoogleCalendar
         self::ensureSchema();
         $account = self::getAccount($userId);
         if (!$account) return ['skipped' => 'not connected'];
+        if (!empty($account['expired_at'])) return ['skipped' => 'expired'];
 
         $token = self::validAccessToken($userId);
         $calendarId = $account['calendar_id'];
@@ -422,7 +475,7 @@ class GoogleCalendar
     public static function syncEntityForUser(int $userId, string $entityType, int $entityId): void
     {
         $account = self::getAccount($userId);
-        if (!$account) return;
+        if (!$account || !empty($account['expired_at'])) return;
 
         $token = self::validAccessToken($userId);
         $calendarId = $account['calendar_id'];
@@ -840,12 +893,18 @@ class GoogleCalendar
         }
 
         $config = self::config();
-        $res = self::http('POST', self::TOKEN_URL, [
-            'client_id'     => $config['google_client_id'],
-            'client_secret' => $config['google_client_secret'],
-            'refresh_token' => $account['refresh_token'],
-            'grant_type'    => 'refresh_token',
-        ], false);
+        try {
+            $res = self::http('POST', self::TOKEN_URL, [
+                'client_id'     => $config['google_client_id'],
+                'client_secret' => $config['google_client_secret'],
+                'refresh_token' => $account['refresh_token'],
+                'grant_type'    => 'refresh_token',
+            ], false);
+        } catch (RuntimeException $e) {
+            if (strpos($e->getMessage(), 'invalid_grant') === false) throw $e;
+            self::markExpired($userId, $account['refresh_token']);
+            throw new RuntimeException('Google connection expired, the user has to reconnect');
+        }
 
         if (empty($res['access_token'])) {
             throw new RuntimeException('Token refresh failed: ' . json_encode($res));
@@ -859,6 +918,20 @@ class GoogleCalendar
         )->execute(['at' => $res['access_token'], 'exp' => $expiresAt, 'uid' => $userId]);
 
         return $res['access_token'];
+    }
+
+    /**
+     * Google answered "invalid_grant": the refresh token is dead for good
+     * (revoked, or older than the 7 days an unpublished Google app gets).
+     * Syncing stops until the user reconnects, which replaces the whole row.
+     * Matching on the token keeps a reconnect that finished meanwhile intact.
+     */
+    private static function markExpired(int $userId, string $refreshToken): void
+    {
+        Database::get()->prepare(
+            'UPDATE google_calendar_accounts SET expired_at = NOW()
+             WHERE user_id = :uid AND refresh_token = :rt AND expired_at IS NULL'
+        )->execute(['uid' => $userId, 'rt' => $refreshToken]);
     }
 
     /** Calendar API call with bearer token. */

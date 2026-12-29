@@ -52,6 +52,7 @@ $roleLabel = $userRole === 'admin' ? 'Administrator' : 'Member';
 require_once __DIR__ . '/../../core/GoogleCalendar.php';
 $_gcalConfigured = GoogleCalendar::isConfigured();
 $_gcalConnected  = $_gcalConfigured && Auth::isLoggedIn() && GoogleCalendar::isConnected(Auth::userId());
+$_gcalExpired    = $_gcalConnected && GoogleCalendar::isExpired(Auth::userId());
 ?>
 <body>
     <nav class="navbar">
@@ -75,10 +76,10 @@ $_gcalConnected  = $_gcalConfigured && Auth::isLoggedIn() && GoogleCalendar::isC
                 </svg>
             </button>
             <?php if ($_gcalConfigured): ?>
-            <div class="calendar-menu<?php echo $_gcalConnected ? ' is-connected' : ''; ?>" id="calendarMenu">
+            <div class="calendar-menu<?php echo $_gcalExpired ? ' is-expired' : ($_gcalConnected ? ' is-connected' : ''); ?>" id="calendarMenu">
                 <button type="button" class="calendar-menu-trigger" id="calendarMenuTrigger"
                         aria-haspopup="true" aria-expanded="false"
-                        title="<?php echo $_gcalConnected ? 'Google Calendar connected' : 'Google Calendar — not connected'; ?>">
+                        title="<?php echo $_gcalExpired ? 'Google Calendar — connection expired' : ($_gcalConnected ? 'Google Calendar connected' : 'Google Calendar — not connected'); ?>">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="3" y="4" width="18" height="18" rx="2"/>
                         <line x1="16" y1="2" x2="16" y2="6"/>
@@ -89,9 +90,11 @@ $_gcalConnected  = $_gcalConfigured && Auth::isLoggedIn() && GoogleCalendar::isC
                 <div class="calendar-menu-dropdown" id="calendarMenuDropdown" role="menu">
                     <div class="calendar-menu-status">
                         <span class="calendar-menu-dot"></span>
-                        <span><?php echo $_gcalConnected ? 'Connected to Google Calendar' : 'Not connected'; ?></span>
+                        <span><?php echo $_gcalExpired ? 'Connection expired, not syncing' : ($_gcalConnected ? 'Connected to Google Calendar' : 'Not connected'); ?></span>
                     </div>
-                    <?php if ($_gcalConnected): ?>
+                    <?php if ($_gcalExpired): ?>
+                        <a href="index.php?page=google_connect" class="calendar-menu-item primary">Reconnect</a>
+                    <?php elseif ($_gcalConnected): ?>
                         <button type="button" class="calendar-menu-item" id="calMenuSyncNow">Sync now</button>
                         <button type="button" class="calendar-menu-item" id="calMenuDisconnect">Disconnect</button>
                     <?php else: ?>
@@ -116,10 +119,12 @@ $_gcalConnected  = $_gcalConfigured && Auth::isLoggedIn() && GoogleCalendar::isC
                     <?php if ($_gcalConfigured): ?>
                     <div class="user-menu-mobile-cal" role="group" aria-label="Calendar sync">
                         <div class="user-menu-mobile-cal-header">
-                            <span class="calendar-menu-dot <?php echo $_gcalConnected ? 'is-on' : ''; ?>"></span>
-                            <?php echo $_gcalConnected ? 'Calendar connected' : 'Calendar not connected'; ?>
+                            <span class="calendar-menu-dot <?php echo $_gcalExpired ? 'is-expired' : ($_gcalConnected ? 'is-on' : ''); ?>"></span>
+                            <?php echo $_gcalExpired ? 'Calendar connection expired' : ($_gcalConnected ? 'Calendar connected' : 'Calendar not connected'); ?>
                         </div>
-                        <?php if ($_gcalConnected): ?>
+                        <?php if ($_gcalExpired): ?>
+                            <a href="index.php?page=google_connect" class="user-menu-link">Reconnect calendar</a>
+                        <?php elseif ($_gcalConnected): ?>
                             <button type="button" class="user-menu-link" id="calMenuSyncNowMobile">Sync calendar now</button>
                             <button type="button" class="user-menu-link" id="calMenuDisconnectMobile">Disconnect calendar</button>
                         <?php else: ?>

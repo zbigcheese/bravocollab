@@ -442,6 +442,8 @@ CREATE TABLE IF NOT EXISTS `whats_next_sent` (
 -- access_token expires after ~1h and is refreshed using refresh_token.
 -- calendar_id is the dedicated "BravoCollab" calendar we create at connect
 -- time so we never touch the user's primary calendar.
+-- expired_at is set when Google refuses the refresh_token; the user has to
+-- reconnect, which keeps the same calendar.
 CREATE TABLE IF NOT EXISTS `google_calendar_accounts` (
     `user_id`        INT UNSIGNED PRIMARY KEY,
     `access_token`   TEXT NOT NULL,
@@ -449,6 +451,7 @@ CREATE TABLE IF NOT EXISTS `google_calendar_accounts` (
     `expires_at`     DATETIME NOT NULL,
     `calendar_id`    VARCHAR(255) NOT NULL,
     `connected_at`   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `expired_at`     DATETIME DEFAULT NULL,
     FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

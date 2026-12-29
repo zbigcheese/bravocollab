@@ -419,11 +419,16 @@ echo "Sent {$wnSent} 'what's next' digest emails.\n";
 require_once __DIR__ . '/core/GoogleCalendar.php';
 GoogleCalendar::ensureSchema();
 $gcalAccounts = $db->query('SELECT user_id FROM google_calendar_accounts')->fetchAll(PDO::FETCH_COLUMN);
-$gcalSummary = ['users' => 0, 'created' => 0, 'updated' => 0, 'deleted' => 0, 'failed' => 0, 'entity_failed' => 0];
+$gcalSummary = ['users' => 0, 'created' => 0, 'updated' => 0, 'deleted' => 0, 'failed' => 0, 'entity_failed' => 0, 'expired' => 0];
 foreach ($gcalAccounts as $gUid) {
     $gcalSummary['users']++;
     try {
         $r = GoogleCalendar::syncUser((int) $gUid);
+        if (($r['skipped'] ?? '') === 'expired') {
+            $gcalSummary['users']--;
+            $gcalSummary['expired']++;
+            continue;
+        }
         $gcalSummary['created']  += (int) ($r['created']  ?? 0);
         $gcalSummary['updated']  += (int) ($r['updated']  ?? 0);
         $gcalSummary['deleted']  += (int) ($r['deleted']  ?? 0);
@@ -439,7 +444,8 @@ foreach ($gcalAccounts as $gUid) {
 echo "Google Calendar: synced {$gcalSummary['users']} user(s) — "
    . "{$gcalSummary['created']} created, {$gcalSummary['updated']} updated, "
    . "{$gcalSummary['deleted']} removed, {$gcalSummary['failed']} failed, "
-   . "{$gcalSummary['entity_failed']} event(s) rejected.\n";
+   . "{$gcalSummary['entity_failed']} event(s) rejected, "
+   . "{$gcalSummary['expired']} expired connection(s) waiting for a reconnect.\n";
 
 // Expired AI-assistant (OAuth) codes and tokens.
 require_once __DIR__ . '/core/OAuthServer.php';

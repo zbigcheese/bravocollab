@@ -301,6 +301,17 @@ a:hover {
     border: 2px solid #F16820;
     border-radius: 50%;
 }
+/* Expired connection: red dot with a white ring, readable on the orange bar. */
+.calendar-menu.is-expired .calendar-menu-trigger { color: #fff; }
+.calendar-menu.is-expired .calendar-menu-trigger::after {
+    content: "";
+    position: absolute;
+    top: 2px; right: 2px;
+    width: 12px; height: 12px;
+    background: #C9372C;
+    border: 2px solid #fff;
+    border-radius: 50%;
+}
 
 .calendar-menu-dropdown {
     position: absolute;
@@ -336,6 +347,8 @@ a:hover {
 }
 .calendar-menu.is-connected .calendar-menu-dot,
 .calendar-menu-dot.is-on { background: #61BD4F; }
+.calendar-menu.is-expired .calendar-menu-dot,
+.calendar-menu-dot.is-expired { background: #C9372C; }
 
 .calendar-menu-item {
     display: block;
